@@ -105,6 +105,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        use_o_direct: bool | None = None,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -123,6 +124,11 @@ class FileSystemTierManager(SecondaryTierManager):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
+        use_o_direct: Whether block I/O bypasses the page cache. None
+            (default) probes the directory and uses O_DIRECT when it works.
+            False always uses buffered I/O, e.g. on network filesystems where
+            client caching and read-ahead help. True requires O_DIRECT and
+            raises if the filesystem rejects it.
 
         """
         super().__init__(
@@ -178,8 +184,16 @@ class FileSystemTierManager(SecondaryTierManager):
         # rather than failing every block.
         # This can result in a write as part of the probe even if we are in
         # read only mode.
-        self._use_o_direct = probe_o_direct(os.path.dirname(config_path))
-        if not self._use_o_direct:
+        if use_o_direct is False:
+            self._use_o_direct = False
+        else:
+            self._use_o_direct = probe_o_direct(os.path.dirname(config_path))
+            if use_o_direct and not self._use_o_direct:
+                raise ValueError(
+                    f"use_o_direct=True but O_DIRECT is not supported at "
+                    f"'{root_dir}' for the '{tier_type}' KV offload tier"
+                )
+        if use_o_direct is None and not self._use_o_direct:
             logger.warning(
                 "O_DIRECT is not supported at '%s'; falling back to buffered "
                 "I/O for the '%s' KV offload tier.",
