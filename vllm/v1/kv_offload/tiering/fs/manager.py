@@ -184,14 +184,20 @@ class FileSystemTierManager(SecondaryTierManager):
         # rather than failing every block.
         # This can result in a write as part of the probe even if we are in
         # read only mode.
+        if use_o_direct is not None and not isinstance(use_o_direct, bool):
+            raise ValueError(
+                f"use_o_direct must be None, True or False, got {use_o_direct!r}"
+            )
         if use_o_direct is False:
             self._use_o_direct = False
         else:
             self._use_o_direct = probe_o_direct(os.path.dirname(config_path))
             if use_o_direct and not self._use_o_direct:
                 raise ValueError(
-                    f"use_o_direct=True but O_DIRECT is not supported at "
-                    f"'{root_dir}' for the '{tier_type}' KV offload tier"
+                    f"use_o_direct=True but an O_DIRECT probe write failed in "
+                    f"'{os.path.dirname(config_path)}' for the '{tier_type}' KV "
+                    f"offload tier (unsupported, or the filesystem is full or "
+                    f"read-only)"
                 )
         if use_o_direct is None and not self._use_o_direct:
             logger.warning(

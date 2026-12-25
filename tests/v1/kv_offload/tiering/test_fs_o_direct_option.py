@@ -78,7 +78,7 @@ def test_false_skips_probe_and_uses_buffered_io(tmp_path, monkeypatch):
 
 def test_true_raises_when_unsupported(tmp_path, monkeypatch):
     monkeypatch.setattr(_PROBE, lambda _dir: False)
-    with pytest.raises(ValueError, match="use_o_direct=True"):
+    with pytest.raises(ValueError, match="use_o_direct=True but"):
         _tier(tmp_path, _page_aligned_rand_tensor(2, _BLOCK_ELEMENTS), use_o_direct=True)
 
 
@@ -111,3 +111,10 @@ def test_factory_forwards_use_o_direct(tmp_path, monkeypatch):
         assert tier._use_o_direct is False
     finally:
         tier.shutdown()
+
+
+@pytest.mark.parametrize("value", ["false", "true", 0, 1])
+def test_non_boolean_values_are_rejected(tmp_path, monkeypatch, value):
+    monkeypatch.setattr(_PROBE, lambda _dir: True)
+    with pytest.raises(ValueError, match="must be None, True or False"):
+        _tier(tmp_path, _page_aligned_rand_tensor(2, _BLOCK_ELEMENTS), use_o_direct=value)
