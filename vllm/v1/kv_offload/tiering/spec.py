@@ -86,6 +86,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TieringOffloadingMetrics,
 )
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
+from vllm.v1.kv_offload.tiering.load_gate import LoadGate, LoadGateConfig
 from vllm.v1.kv_offload.tiering.manager import (
     DEFAULT_TIER_POLL_INTERVAL_S,
     CPUPrimaryTierOffloadingManager,
@@ -114,9 +115,32 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
+        "load_gate",
         "secondary_tiers",
         "tier_poll_interval_s",
     }
+
+    def _build_load_gate(
+        self, secondary_tiers: list[SecondaryTierManager]
+    ) -> LoadGate | None:
+        """The load-or-recompute gate from `load_gate` in the extra config."""
+        cfg = LoadGateConfig.from_dict(self.extra_config.get("load_gate"))
+        if not cfg.enabled or not secondary_tiers:
+            return None
+        cache = self.config.cache
+        tokens_per_chunk = cache.tokens_per_hash * cache.blocks_per_chunk
+        logger.info(
+            "Load gate enabled (margin=%.2f, shadow=%s, %d tokens/chunk)",
+            cfg.margin,
+            cfg.shadow,
+            tokens_per_chunk,
+        )
+        return LoadGate(
+            num_tiers=len(secondary_tiers),
+            tokens_per_chunk=tokens_per_chunk,
+            config=cfg,
+            tier_names=[f"#{i}({t.tier_type})" for i, t in enumerate(secondary_tiers)],
+        )
 
     @classmethod
     @override
@@ -522,6 +546,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
                     offloading_parent=offloading_parent,
+                    load_gate=self._build_load_gate(secondary_tiers),
                 )
                 self._manager = tiering_manager
             except Exception:

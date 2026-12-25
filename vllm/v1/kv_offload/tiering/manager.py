@@ -63,6 +63,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.load_gate import LoadGate
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -444,6 +445,7 @@ class TieringOffloadingManager(OffloadingManager):
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
         offloading_parent: OffloadingParent | None = None,
+        load_gate: LoadGate | None = None,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -461,8 +463,12 @@ class TieringOffloadingManager(OffloadingManager):
                 state. The manager calls it at its poll safe points when a
                 tier signals, through its parent handle, that an async lookup
                 has resolved.
+            load_gate: Decides per request and tier whether a secondary hit
+                is loaded or recomputed (see load_gate.py). None loads every
+                hit.
 
         """
+        self._load_gate = load_gate
         # Guards this manager and every tier it composes, the primary tier
         # included. A real lock because the tier-poll thread enters the
         # manager too; the primary tier has none of its own.
@@ -867,6 +873,8 @@ class TieringOffloadingManager(OffloadingManager):
                 self._metrics.on_job_finished(job_metadata, completed_job)
 
                 if transfer_job.is_promotion:
+                    if self._load_gate is not None:
+                        self._record_load_time(i, transfer_job, completed_job)
                     # secondary→primary transfer (promotion) completed.
                     # Make chunks available in primary tier.
                     self._complete_promotion(job_metadata, completed_job)
@@ -879,6 +887,25 @@ class TieringOffloadingManager(OffloadingManager):
                     self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
+
+    def _record_load_time(
+        self,
+        tier_idx: int,
+        transfer_job: TieringTransferJob,
+        completed_job: JobResult,
+    ) -> None:
+        assert self._load_gate is not None
+        if not transfer_job.is_materialized():
+            return  # cancelled before it read anything
+        finished_at = completed_job.finished_at
+        if finished_at is None:
+            finished_at = time.monotonic()
+        self._load_gate.on_load_finished(
+            tier_idx,
+            len(transfer_job.keys),
+            finished_at - transfer_job.submit_time,
+            completed_job.success,
+        )
 
     def _complete_deferred_releases(self, tier_idx: int) -> None:
         released = [
@@ -1029,6 +1056,12 @@ class TieringOffloadingManager(OffloadingManager):
                 )
                 if req_context.req_id in self._promotion_failed_requests:
                     return LookupResult.MISS
+                if self._load_gate is not None and not self._load_gate.should_load(
+                    i, req_context.req_id
+                ):
+                    # Loading from this tier is measured to be slower than
+                    # recomputing: look further, else recompute.
+                    continue
                 return LookupResult.HIT_PENDING
             if result is LookupResult.RETRY:
                 any_retry = True
@@ -1964,6 +1997,8 @@ class TieringOffloadingManager(OffloadingManager):
         # A plan that never reached prepare_load gives its pins back now.
         self._release_plan(req_context.req_id)
         self._cancel_request_promotions(req_context.req_id)
+        if self._load_gate is not None:
+            self._load_gate.forget(req_context.req_id)
         self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
 
     def _maybe_cancel_promotion(self, job_id: JobId) -> None:
@@ -2055,6 +2090,8 @@ class TieringOffloadingManager(OffloadingManager):
         # lookup()/prepare_store() were never called (e.g. no requests
         # scheduled but a tier still has_pending_work()).
         self._maybe_process_finished_jobs()
+        if self._load_gate is not None:
+            self._load_gate.on_step(context.num_scheduled_tokens)
 
         for tier in self.secondary_tiers:
             tier.serve_external_requests(self._tier_parents[tier])

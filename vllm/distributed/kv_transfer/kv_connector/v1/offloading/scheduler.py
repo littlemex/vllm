@@ -1983,6 +1983,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
             live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
+            num_scheduled_tokens=scheduler_output.total_num_scheduled_tokens,
         )
 
         # Flush jobs for preempted requests.

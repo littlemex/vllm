@@ -207,6 +207,8 @@ class ScheduleEndContext(NamedTuple):
     # and those whose async load was accepted but deferred. A plan whose
     # request is absent releases its commit pins.
     live_plan_req_ids: Collection[str]
+    # Tokens scheduled this step (prefill and decode), if the caller knows.
+    num_scheduled_tokens: int | None = None
 
 
 class CommittedHits(NamedTuple):
