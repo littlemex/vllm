@@ -16,6 +16,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
+import threading
 from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -67,6 +68,79 @@ class _JobRecord:
     job: TransferJob
     # Blocks actually read or written; reported as transfer_bytes.
     transferred_blocks: int | None = None
+    # Load jobs: blocks read by each task, in key order. None until the job is
+    # materialized. A task that fails stores the blocks it read before the
+    # failure, so the loaded prefix is the sum up to the first short slice.
+    slice_loaded: list[int] | None = None
+    # Load jobs: the key range each task reads, fixed at materialization.
+    slices: list[range] | None = None
+
+
+def _split(n: int, per_task: int | None) -> list[range]:
+    """Split `range(n)` into contiguous slices of at most `per_task` items."""
+    if not per_task or n <= per_task:
+        return [range(n)]
+    return [range(i, min(i + per_task, n)) for i in range(0, n, per_task)]
+
+
+def _split_even(n: int, n_parts: int) -> list[range]:
+    """Split `range(n)` into `n_parts` contiguous slices, some possibly empty."""
+    base, extra = divmod(n, n_parts)
+    out, start = [], 0
+    for i in range(n_parts):
+        stop = start + base + (1 if i < extra else 0)
+        out.append(range(start, stop))
+        start = stop
+    return out
+
+
+def _num_load_tasks(job: TransferJob, per_task: int | None) -> int:
+    """Tasks to enqueue for a load before its keys are known.
+
+    A promotion's keys are only available after materialization, which runs
+    on the pool thread, but the pool needs the task count up front. Size it
+    from the keys the job asked for; materialization can only shrink that set.
+    """
+    if not per_task:
+        return 1
+    requested = getattr(job, "requested_keys", None)
+    if requested is None:
+        try:
+            requested = job.keys
+        except ValueError:
+            return 1
+    return max(1, len(_split(len(requested), per_task)))
+
+
+def _loaded_prefix(slice_loaded: list[int], slices: list[range]) -> int:
+    """Number of leading keys loaded: full slices up to the first short one."""
+    total = 0
+    for loaded, sl in zip(slice_loaded, slices):
+        total += loaded
+        if loaded < len(sl):
+            break
+    return total
+
+
+class _MaterializeOnce:
+    """Runs a job's materialization exactly once across its tasks.
+
+    The first task to arrive materializes; the others wait for it and share
+    the outcome.
+    """
+
+    __slots__ = ("_lock", "_result")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._result: bool | None = None
+
+    def run(self, materialize) -> bool:
+        with self._lock:
+            if self._result is None:
+                self._result = False
+                self._result = materialize()
+            return self._result
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -105,6 +179,7 @@ class FileSystemTierManager(SecondaryTierManager):
         locality: str | None = None,
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
+        blocks_per_io_task: int | None = None,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -123,6 +198,11 @@ class FileSystemTierManager(SecondaryTierManager):
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
+        blocks_per_io_task: Largest number of blocks one I/O task reads or
+            writes. A job larger than this is split into contiguous slices
+            that the thread pool runs in parallel, so one long request uses
+            several I/O threads instead of one. None (default) runs each job
+            as a single task.
 
         """
         super().__init__(
@@ -151,6 +231,11 @@ class FileSystemTierManager(SecondaryTierManager):
         self._job_errors: dict[JobId, Exception] = {}
 
         self._block_size: int = self.block_size_bytes
+        if blocks_per_io_task is not None and blocks_per_io_task < 1:
+            raise ValueError(
+                f"blocks_per_io_task must be >= 1, got {blocks_per_io_task}"
+            )
+        self._blocks_per_io_task = blocks_per_io_task
 
         # Opt in; FileMapper enables it only for a parallelism-invariant block.
         self.file_mapper = FileMapper.from_offloading_spec(
@@ -212,24 +297,38 @@ class FileSystemTierManager(SecondaryTierManager):
         keys = list(job_metadata.keys)
         paths = [self.file_mapper.get_file_name(key) for key in keys]
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+        slices = _split(len(paths), self._blocks_per_io_task)
+        count_lock = threading.Lock()
 
-        def store_task() -> None:
-            record.transferred_blocks = batch_store_block(
-                paths,
-                self._primary_kv_view,
-                offsets,
-                self._block_size,
-                self._use_o_direct,
-            )
+        def make_store_task(sl: range):
+            def store_task() -> None:
+                n = batch_store_block(
+                    paths[sl.start : sl.stop],
+                    self._primary_kv_view,
+                    offsets[sl.start : sl.stop],
+                    self._block_size,
+                    self._use_o_direct,
+                )
+                with count_lock:
+                    record.transferred_blocks = (record.transferred_blocks or 0) + n
 
-        self._pool.enqueue_store(job_id, 1, [store_task])
+            return store_task
+
+        self._pool.enqueue_store(
+            job_id, len(slices), [make_store_task(sl) for sl in slices]
+        )
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
         job_id = job_metadata.job_id
         record = self._job_records[job_id] = _JobRecord(job_metadata)
 
-        def load_task() -> None:
+        n_tasks = _num_load_tasks(job_metadata, self._blocks_per_io_task)
+        once = _MaterializeOnce()
+        materialized_keys: list[OffloadKey] = []
+        materialized_offsets: list[int] = []
+
+        def materialize() -> bool:
             try:
                 materialized = self._materialize_under_lock(job_metadata)
             except Exception as exc:
@@ -237,44 +336,67 @@ class FileSystemTierManager(SecondaryTierManager):
                 # to the scheduler thread.
                 self._job_errors[job_id] = exc
                 raise
-            if not materialized:
-                return
-
-            record.transferred_blocks = 0
-            keys = list(job_metadata.keys)
-            # TODO (varun): Path generation is expensive. Consider doing in
-            # Scheduler thread.
-            paths = [self.file_mapper.get_file_name(k) for k in keys]
-            offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
-            assert len(paths) == len(offsets)
-
-            try:
-                batch_load_block(
-                    paths,
-                    self._primary_kv_view,
-                    offsets,
-                    self._block_size,
-                    self._use_o_direct,
+            if materialized:
+                # keys/chunk_ids are valid only after materialization; copy
+                # them once so every task slices the same sequences.
+                materialized_keys.extend(job_metadata.keys)
+                materialized_offsets.extend(
+                    int(cid) * self._block_size for cid in job_metadata.chunk_ids
                 )
-                record.transferred_blocks = len(paths)
-            except OSError as exc:
-                # Runs on the pool worker thread. Record how many blocks loaded
-                # before the failure so get_finished_jobs can keep them; this
-                # write precedes task_done, so the scheduler reads it safely
-                # under the GIL once the finished queue hands back this job.
-                record.transferred_blocks = getattr(exc, "num_succeeded", 0)
-                # Surfaces errno (e.g. EMFILE "Too many open files") for both
-                # the C and Python load paths.
-                logger.debug(
-                    "Load of %d blocks for job %s failed at block %d: %s",
-                    len(paths),
-                    job_id,
-                    record.transferred_blocks,
-                    exc,
-                )
-                raise
+                assert len(materialized_keys) == len(materialized_offsets)
+                record.slices = _split_even(len(materialized_keys), n_tasks)
+                record.slice_loaded = [0] * n_tasks
+            return materialized
 
-        self._pool.enqueue_load(job_id, 1, [load_task])
+        def make_load_task(idx: int):
+            def load_task() -> None:
+                if not once.run(materialize):
+                    return
+                assert record.slice_loaded is not None and record.slices is not None
+                sl = record.slices[idx]
+                if not sl:
+                    return
+                # TODO (varun): Path generation is expensive. Consider doing in
+                # Scheduler thread.
+                paths = [
+                    self.file_mapper.get_file_name(k)
+                    for k in materialized_keys[sl.start : sl.stop]
+                ]
+                offsets = materialized_offsets[sl.start : sl.stop]
+                try:
+                    batch_load_block(
+                        paths,
+                        self._primary_kv_view,
+                        offsets,
+                        self._block_size,
+                        self._use_o_direct,
+                    )
+                    record.slice_loaded[idx] = len(paths)
+                except OSError as exc:
+                    # Runs on the pool worker thread. Record how many blocks
+                    # this slice loaded before the failure so get_finished_jobs
+                    # can keep the loaded prefix; this write precedes task_done,
+                    # so the scheduler reads it safely under the GIL once the
+                    # finished queue hands back this job.
+                    record.slice_loaded[idx] = getattr(exc, "num_succeeded", 0)
+                    # Surfaces errno (e.g. EMFILE "Too many open files") for
+                    # both the C and Python load paths.
+                    logger.debug(
+                        "Load of %d blocks for job %s failed at block %d: %s",
+                        len(paths),
+                        job_id,
+                        sl.start + record.slice_loaded[idx],
+                        exc,
+                    )
+                    raise
+
+            return load_task
+
+        self._pool.enqueue_load(
+            job_id,
+            n_tasks,
+            [make_load_task(i) for i in range(n_tasks)],
+        )
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
@@ -288,6 +410,11 @@ class FileSystemTierManager(SecondaryTierManager):
             job_id = finished.job_id
             record = self._job_records.pop(job_id)
 
+            if record.slice_loaded is not None:
+                assert record.slices is not None
+                record.transferred_blocks = _loaded_prefix(
+                    record.slice_loaded, record.slices
+                )
             block_count = record.transferred_blocks
             transfer_bytes = (
                 block_count * self._block_size if block_count is not None else None
