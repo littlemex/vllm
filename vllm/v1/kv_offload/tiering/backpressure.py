@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+import os
+import threading
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 
 class BackpressurePolicy(ABC):
@@ -447,4 +450,165 @@ class EMABackpressureDetector(BackpressureDetector):
         return {
             "store_latency_ema": self._ema,
             "consecutive_store_failures": self._consecutive_failures,
+        }
+
+
+def _nearest_existing_path(path: str) -> str:
+    """Return `path` or its closest existing ancestor.
+
+    A tier's root directory may not exist yet when the detector is built
+    (the tier creates per-rank subdirectories on first store), but the
+    filesystem that will hold it already does.
+    """
+    path = os.path.abspath(path)
+    while not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    return path
+
+
+def filesystem_usage(path: str) -> float:
+    """Fraction of the filesystem holding `path` that is unavailable to
+    unprivileged writers, in [0, 1]."""
+    st = os.statvfs(path)
+    if st.f_blocks == 0:
+        return 0.0
+    return 1.0 - st.f_bavail / st.f_blocks
+
+
+class CapacityBackpressureDetector(BackpressureDetector):
+    """Pressure while the filesystem holding a tier is above a usage watermark.
+
+    Latency-based detectors (`EMABackpressureDetector`) see a full
+    filesystem only after stores start failing. This detector reads the
+    usage of the filesystem directly and stops admitting stores before it
+    fills, so a storage tier degrades to "no new blocks" instead of
+    "every store fails with ENOSPC".
+
+    Usage is sampled on a background thread every `poll_interval_s`
+    seconds; `is_under_pressure` only reads the last sample, so the
+    scheduler thread never performs I/O (ARCHITECTURE **Threads**).
+    Pressure turns on at `high_usage` and off below `low_usage`.
+
+    The detector only gates admission. Reclaiming space is the job of an
+    evictor that runs outside the engine (`vllm.v1.kv_offload.tiering.fs.
+    evictor`): it deletes the least recently used block files when usage
+    crosses its own watermark. A deleted block that a request then tries
+    to load is reported as a miss and recomputed.
+
+    Example tier config::
+
+        {"type": "fs", "root_dir": "/mnt/kv",
+         "backpressure": {"backpressure_cls": "CapacityBackpressureDetector",
+                          "path": "/mnt/kv", "high_usage": 0.9,
+                          "low_usage": 0.85}}
+    """
+
+    DEFAULT_HIGH_USAGE = 0.90
+    DEFAULT_LOW_USAGE = 0.85
+    DEFAULT_POLL_INTERVAL_S = 2.0
+
+    def __init__(
+        self,
+        path: str,
+        high_usage: float = DEFAULT_HIGH_USAGE,
+        low_usage: float = DEFAULT_LOW_USAGE,
+        poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+        policy: BackpressurePolicy | None = None,
+        usage_fn: Callable[[str], float] = filesystem_usage,
+        start: bool = True,
+    ):
+        """Args:
+        path: A path on the filesystem that holds the tier (usually the
+            tier's `root_dir`). It need not exist yet.
+        high_usage: Usage fraction at which stores stop being admitted.
+        low_usage: Usage fraction below which stores are admitted again.
+        poll_interval_s: Seconds between usage samples.
+        policy: What to do under pressure. Defaults to `DropStorePolicy`,
+            which drops every store while the filesystem is above the
+            watermark.
+        usage_fn: Returns the usage fraction for a path. Replaceable for
+            tests.
+        start: Start the sampling thread. Tests pass False and call
+            `sample()` directly.
+        """
+        super().__init__(policy=policy or DropStorePolicy())
+        if not (0.0 < low_usage <= high_usage <= 1.0):
+            raise ValueError(
+                "expected 0 < low_usage <= high_usage <= 1, got "
+                f"low_usage={low_usage}, high_usage={high_usage}"
+            )
+        if poll_interval_s <= 0:
+            raise ValueError(f"poll_interval_s must be > 0, got {poll_interval_s}")
+        self._path = path
+        self._high = high_usage
+        self._low = low_usage
+        self._poll_interval_s = poll_interval_s
+        self._usage_fn = usage_fn
+        self._usage: float = 0.0
+        self._under_pressure: bool = False
+        self._sample_errors: int = 0
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        if start:
+            self.sample()
+            self._thread = threading.Thread(
+                target=self._run, name="fs_capacity_detector", daemon=True
+            )
+            self._thread.start()
+
+    def sample(self) -> None:
+        """Read the filesystem usage once and update the pressure state."""
+        try:
+            usage = self._usage_fn(_nearest_existing_path(self._path))
+        except OSError:
+            # Keep the last state; a transient stat failure (for example a
+            # remote filesystem hiccup) must not flip admission.
+            self._sample_errors += 1
+            return
+        self._usage = usage
+        if self._under_pressure:
+            if usage < self._low:
+                self._under_pressure = False
+        elif usage >= self._high:
+            self._under_pressure = True
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait(self._poll_interval_s)
+            self._wake.clear()
+            if self._stop.is_set():
+                return
+            self.sample()
+
+    def close(self) -> None:
+        """Stop the sampling thread."""
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self._poll_interval_s + 1.0)
+
+    def on_store_completed(self, elapsed_s: float, num_bytes: int) -> None:
+        return
+
+    def on_store_failed(self) -> None:
+        # A failed store is often the first sign of a full filesystem;
+        # sample now instead of waiting for the next interval.
+        self._wake.set()
+
+    def is_under_pressure(self) -> bool:
+        return self._under_pressure
+
+    def reset(self) -> None:
+        self._sample_errors = 0
+        self._policy.reset()
+
+    @property
+    def stats(self) -> dict[str, float]:
+        return {
+            "filesystem_usage": self._usage,
+            "capacity_sample_errors": self._sample_errors,
         }
