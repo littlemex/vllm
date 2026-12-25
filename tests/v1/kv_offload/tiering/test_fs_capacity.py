@@ -285,3 +285,184 @@ def test_cli_once(tmp_path):
         == 0
     )
     assert status.exists()
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups
+# ---------------------------------------------------------------------------
+
+
+def test_filesystem_usage_counts_inodes(monkeypatch):
+    from vllm.v1.kv_offload.tiering import backpressure
+
+    class _St:
+        f_blocks, f_bavail, f_files, f_favail = 100, 90, 100, 2
+
+    monkeypatch.setattr(backpressure.os, "statvfs", lambda p: _St())
+    assert backpressure.filesystem_usage("/x") == pytest.approx(0.98)
+    monkeypatch.setattr(evictor.os, "statvfs", lambda p: _St())
+    assert evictor.filesystem_usage("/x") == pytest.approx(0.98)
+
+
+def test_constructor_does_not_sample_synchronously(tmp_path):
+    import threading
+
+    gate = threading.Event()
+    calls = []
+
+    def slow_usage(path):
+        calls.append(path)
+        gate.wait(5.0)
+        return 0.99
+
+    det = CapacityBackpressureDetector(
+        path=str(tmp_path), usage_fn=slow_usage, poll_interval_s=60.0
+    )
+    try:
+        # Construction returned while the first sample is still blocked.
+        assert not det.is_under_pressure()
+    finally:
+        gate.set()
+        det.close()
+
+
+def test_device_change_is_a_sample_error(tmp_path, monkeypatch):
+    det = CapacityBackpressureDetector(
+        path=str(tmp_path), usage_fn=lambda p: 0.95, start=False
+    )
+    det.sample()
+    assert det.is_under_pressure()
+    real_stat = os.stat
+
+    class _Moved:
+        def __init__(self, st):
+            self.st_dev = st.st_dev + 1
+
+    monkeypatch.setattr(
+        "vllm.v1.kv_offload.tiering.backpressure.os.stat",
+        lambda p, *a, **k: _Moved(real_stat(p)),
+    )
+    det._usage_fn = lambda p: 0.10  # would clear pressure if it were read
+    det.sample()
+    assert det.is_under_pressure()
+    assert det.stats["capacity_sample_errors"] == 1
+
+
+def test_scan_ignores_files_outside_the_tier_layout(tmp_path):
+    good = _block(tmp_path, "abcdef01", 10, 100.0)
+    (tmp_path / "cafe.bin").write_bytes(b"x")
+    wrong = tmp_path / "base_r0" / "abc" / "de_g0" / "ffffff.bin"
+    wrong.write_bytes(b"x")  # hash does not start with the directory prefix
+    other_dir = tmp_path / "data" / "0.bin"
+    other_dir.parent.mkdir()
+    other_dir.write_bytes(b"x")
+    blocks, _ = evictor.scan([str(tmp_path)], tmp_grace_s=600, now=1000.0)
+    assert [e.path for e in blocks] == [str(good)]
+
+
+def test_undeletable_files_are_skipped_not_retried(tmp_path):
+    now = time.time()
+    paths = [_block(tmp_path, f"{i:06x}", 100, now - 100 + i) for i in range(6)]
+    state = {"used": 600}
+    stuck = {str(paths[0]), str(paths[1])}
+
+    def remove_fn(path):
+        if path in stuck:
+            raise PermissionError(1, "Operation not permitted", path)
+        state["used"] -= os.path.getsize(path)
+        os.remove(path)
+
+    report = evictor.run_cycle(
+        [str(tmp_path)],
+        high_usage=0.5,
+        low_usage=0.4,
+        tmp_grace_s=600,
+        usage_fn=lambda p: state["used"] / 1000,
+        size_fn=lambda p: 1000,
+        remove_fn=remove_fn,
+    )
+    # 200 bytes had to go; the two oldest cannot be deleted, so the next two
+    # are removed instead.
+    assert report.evicted_files == 2
+    assert [p.exists() for p in paths] == [True, True, False, False, True, True]
+    assert not report.target_unreachable
+
+
+def test_unreachable_target_is_reported(tmp_path):
+    _block(tmp_path, "abcdef", 100, time.time())
+    report = evictor.run_cycle(
+        [str(tmp_path)],
+        high_usage=0.8,
+        low_usage=0.7,
+        tmp_grace_s=600,
+        usage_fn=lambda p: 0.95,  # foreign data keeps it full
+        size_fn=lambda p: 1000,
+    )
+    assert report.evicted_files == 1
+    assert report.target_unreachable
+
+
+def test_below_high_lists_nothing_unless_sweeping(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        evictor, "scan", lambda *a, **k: (calls.append(1), ([], []))[1]
+    )
+    kw = dict(high_usage=0.9, low_usage=0.8, tmp_grace_s=600,
+              usage_fn=lambda p: 0.1, size_fn=lambda p: 1000)
+    evictor.run_cycle([str(tmp_path)], **kw)
+    assert calls == []
+    evictor.run_cycle([str(tmp_path)], sweep_tmps=True, **kw)
+    assert calls == [1]
+
+
+def test_stale_tmps_are_removed_before_measuring(tmp_path):
+    now = time.time()
+    b = _block(tmp_path, "abcdef", 100, now)
+    tmp = b.parent / ("abcdee.bin_" + "2" * 32 + ".tmp")
+    tmp.write_bytes(b"t" * 300)
+    os.utime(tmp, (now - 10_000, now - 10_000))
+    state = {"used": 950}
+
+    def remove_fn(path):
+        state["used"] -= os.path.getsize(path)
+        os.remove(path)
+
+    report = evictor.run_cycle(
+        [str(tmp_path)],
+        high_usage=0.9,
+        low_usage=0.7,
+        tmp_grace_s=600,
+        usage_fn=lambda p: state["used"] / 1000,
+        size_fn=lambda p: 1000,
+        remove_fn=remove_fn,
+    )
+    assert report.removed_tmp_files == 1
+    assert report.evicted_files == 0  # the temporary alone brought it to 0.65
+    assert b.exists()
+
+
+def test_status_write_failure_does_not_stop_the_evictor(tmp_path):
+    _block(tmp_path, "abcdef", 10, time.time())
+    bad_status = tmp_path / "no" / "such" / "dir" / "status.json"
+    assert (
+        evictor.main(
+            ["--root-dir", str(tmp_path), "--once", "--high-usage", "1.0",
+             "--low-usage", "1.0", "--status-file", str(bad_status)]
+        )
+        == 0
+    )
+
+
+def test_cli_once_returns_nonzero_on_failed_cycle(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("gone")
+
+    monkeypatch.setattr(evictor, "run_cycle", boom)
+    assert evictor.main(["--root-dir", str(tmp_path), "--once"]) == 1
+
+
+@pytest.mark.parametrize("flag,value", [("--interval-s", "0"),
+                                        ("--tmp-sweep-every", "0")])
+def test_cli_rejects_bad_intervals(tmp_path, flag, value):
+    with pytest.raises(SystemExit):
+        evictor.main(["--root-dir", str(tmp_path), "--once", flag, value])

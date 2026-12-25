@@ -8,6 +8,9 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 class BackpressurePolicy(ABC):
     """Decides what action to take when a detector signals pressure."""
@@ -471,11 +474,18 @@ def _nearest_existing_path(path: str) -> str:
 
 def filesystem_usage(path: str) -> float:
     """Fraction of the filesystem holding `path` that is unavailable to
-    unprivileged writers, in [0, 1]."""
+    unprivileged writers, in [0, 1].
+
+    The larger of the block and inode usage: a filesystem with free bytes
+    but no free inodes fails every new file with ENOSPC too.
+    """
     st = os.statvfs(path)
-    if st.f_blocks == 0:
-        return 0.0
-    return 1.0 - st.f_bavail / st.f_blocks
+    usage = 0.0
+    if st.f_blocks > 0:
+        usage = 1.0 - st.f_bavail / st.f_blocks
+    if st.f_files > 0:
+        usage = max(usage, 1.0 - st.f_favail / st.f_files)
+    return usage
 
 
 class CapacityBackpressureDetector(BackpressureDetector):
@@ -542,7 +552,11 @@ class CapacityBackpressureDetector(BackpressureDetector):
             )
         if poll_interval_s <= 0:
             raise ValueError(f"poll_interval_s must be > 0, got {poll_interval_s}")
-        self._path = path
+        self._path = os.path.abspath(path)
+        # Resolved on the first sample: the directory actually stat'ed and
+        # its device, so a later unmount or ESTALE is an error rather than a
+        # silent fallback to the parent filesystem.
+        self._resolved: tuple[str, int] | None = None
         self._high = high_usage
         self._low = low_usage
         self._poll_interval_s = poll_interval_s
@@ -554,29 +568,67 @@ class CapacityBackpressureDetector(BackpressureDetector):
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         if start:
-            self.sample()
+            # The first sample runs on the thread: a hung remote filesystem
+            # must not block engine start-up. Until it completes, stores are
+            # admitted, as with no detector.
             self._thread = threading.Thread(
                 target=self._run, name="fs_capacity_detector", daemon=True
             )
             self._thread.start()
 
+    def _target(self) -> str:
+        """The directory to stat, resolved once; raises OSError if it moved to
+        another device (unmounted, remounted) since it was resolved."""
+        if self._resolved is None:
+            resolved = _nearest_existing_path(self._path)
+            self._resolved = (resolved, os.stat(resolved).st_dev)
+            logger.info(
+                "CapacityBackpressureDetector watches '%s' (for '%s')",
+                resolved,
+                self._path,
+            )
+        resolved, dev = self._resolved
+        if os.stat(resolved).st_dev != dev:
+            raise OSError(f"'{resolved}' is no longer on the device it was on")
+        return resolved
+
     def sample(self) -> None:
         """Read the filesystem usage once and update the pressure state."""
         try:
-            usage = self._usage_fn(_nearest_existing_path(self._path))
-        except OSError:
+            usage = self._usage_fn(self._target())
+        except OSError as exc:
             # Keep the last state; a transient stat failure (for example a
             # remote filesystem hiccup) must not flip admission.
+            if self._sample_errors == 0:
+                logger.warning(
+                    "CapacityBackpressureDetector cannot read the usage of "
+                    "'%s'; keeping the last state: %s",
+                    self._path,
+                    exc,
+                )
             self._sample_errors += 1
             return
         self._usage = usage
         if self._under_pressure:
             if usage < self._low:
                 self._under_pressure = False
+                logger.info(
+                    "Usage of '%s' fell to %.3f; admitting stores again",
+                    self._path,
+                    usage,
+                )
         elif usage >= self._high:
             self._under_pressure = True
+            logger.info(
+                "Usage of '%s' reached %.3f; dropping stores until it is below "
+                "%.3f",
+                self._path,
+                usage,
+                self._low,
+            )
 
     def _run(self) -> None:
+        self.sample()
         while not self._stop.is_set():
             self._wake.wait(self._poll_interval_s)
             self._wake.clear()
