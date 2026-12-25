@@ -175,8 +175,39 @@ def test_verdict_changes_are_logged(caplog):
     assert "RECOMPUTE" in lines[0] and "s/chunk" in lines[0]
 
 
+def test_stats_summary_is_logged_at_most_once_per_interval(caplog):
+    import logging
+
+    clock = _Clock()
+    gate = _measured_gate(
+        clock, load_s_per_chunk=1.0, probe_interval_s=1e9, stats_log_interval_s=60.0
+    )
+    gate._tiers[0].last_probe = clock.t
+    gate.should_load(0, "x")  # one skip
+    with caplog.at_level(logging.INFO, logger="vllm.v1.kv_offload.tiering.load_gate"):
+        clock.t += 60.0
+        gate.on_step(0)
+        clock.t += 1.0
+        gate.on_step(0)  # within the interval: not logged again
+    lines = [r.getMessage() for r in caplog.records if "Load gate stats" in r.getMessage()]
+    assert len(lines) == 1
+    assert "load_gate_tier0_skips=1" in lines[0]
+
+
+def test_stats_summary_can_be_disabled(caplog):
+    import logging
+
+    clock = _Clock()
+    gate = _measured_gate(clock, load_s_per_chunk=1.0, stats_log_interval_s=0)
+    gate.should_load(0, "x")
+    with caplog.at_level(logging.INFO, logger="vllm.v1.kv_offload.tiering.load_gate"):
+        clock.t += 1e6
+        gate.on_step(0)
+    assert not [r for r in caplog.records if "Load gate stats" in r.getMessage()]
+
+
 @pytest.mark.parametrize(
-    "cfg", [{"margin": 0}, {"probe_interval_s": 0}, {"no_such_key": 1}]
+    "cfg", [{"margin": 0}, {"probe_interval_s": 0}, {"no_such_key": 1}, {"stats_log_interval_s": -1}]
 )
 def test_config_validation(cfg):
     with pytest.raises((ValueError, TypeError)):

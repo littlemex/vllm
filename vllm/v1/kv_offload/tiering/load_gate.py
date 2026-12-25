@@ -91,6 +91,9 @@ class LoadGateConfig:
     # idle and not used to measure the recompute rate.
     min_step_tokens: int = 256
     max_step_gap_s: float = 2.0
+    # Log the measured speeds and the decision counts at most this often
+    # (0 disables the summary; verdict changes are always logged).
+    stats_log_interval_s: float = 60.0
 
     @classmethod
     def from_dict(cls, d: dict | None) -> LoadGateConfig:
@@ -105,6 +108,8 @@ class LoadGateConfig:
             raise ValueError(f"load_gate.margin must be > 0, got {cfg.margin}")
         if cfg.probe_interval_s <= 0 or cfg.max_step_gap_s <= 0:
             raise ValueError("load_gate intervals must be > 0")
+        if cfg.stats_log_interval_s < 0:
+            raise ValueError("load_gate.stats_log_interval_s must be >= 0")
         return cfg
 
 
@@ -131,12 +136,14 @@ class LoadGate:
         self._last_step_tokens = 0
         # req_id -> tier_idx -> decision, so repeated lookups agree.
         self._decisions: dict[str, dict[int, bool]] = {}
+        self._last_stats_log = clock()
 
     # ----------------------------------------------------------- measurement
 
     def on_step(self, num_scheduled_tokens: int | None) -> None:
         """Called once per scheduler step with the tokens it scheduled."""
         now = self._clock()
+        self._maybe_log_stats(now)
         prev, prev_tokens = self._last_step, self._last_step_tokens
         self._last_step = now
         self._last_step_tokens = num_scheduled_tokens or 0
@@ -227,6 +234,22 @@ class LoadGate:
             recompute_s,
             self._tokens_per_chunk,
             rate,
+        )
+
+    def _maybe_log_stats(self, now: float) -> None:
+        interval = self.config.stats_log_interval_s
+        if interval <= 0 or now - self._last_stats_log < interval:
+            return
+        self._last_stats_log = now
+        if not any(st.loads or st.skips for st in self._tiers):
+            return
+        logger.info(
+            "Load gate stats%s: %s",
+            " (shadow)" if self.config.shadow else "",
+            ", ".join(
+                f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}"
+                for k, v in self.stats.items()
+            ),
         )
 
     def forget(self, req_id: str) -> None:
