@@ -48,7 +48,6 @@ from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
     _loaded_prefix,
     _split,
-    _split_even,
 )
 
 # Re-run the existing behavioural tests with the splitting `fs_tier` fixture
@@ -61,7 +60,7 @@ test_split_batched_partial_load_failure_keeps_loaded_blocks = _t_partial
 test_split_batched_load_first_block_fails_marks_whole_batch = _t_first_fail
 
 
-def _make_tier(tmp_path, per_task, n_threads=4, num_blocks=_NUM_BLOCKS):
+def _make_tier(tmp_path, per_task, n_threads=4, num_blocks=_NUM_BLOCKS, n_write=None):
     tensor = _page_aligned_zero_tensor(num_blocks, _BLOCK_ELEMENTS)
     tier = FileSystemTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
@@ -69,7 +68,7 @@ def _make_tier(tmp_path, per_task, n_threads=4, num_blocks=_NUM_BLOCKS):
         tier_type="fs",
         root_dir=str(tmp_path),
         n_read_threads=n_threads,
-        n_write_threads=n_threads,
+        n_write_threads=n_threads if n_write is None else n_write,
         blocks_per_io_task=per_task,
     )
     return tier, tensor
@@ -92,16 +91,6 @@ def test_split():
     assert _split(5, 5) == [range(5)]
     assert _split(5, 2) == [range(0, 2), range(2, 4), range(4, 5)]
     assert _split(0, 2) == [range(0)]
-
-
-def test_split_even_covers_range_in_order():
-    for n in range(0, 12):
-        for parts in range(1, 6):
-            slices = _split_even(n, parts)
-            assert len(slices) == parts
-            assert [i for sl in slices for i in sl] == list(range(n))
-            sizes = [len(sl) for sl in slices]
-            assert max(sizes) - min(sizes) <= 1
 
 
 def test_loaded_prefix_stops_at_first_short_slice():
@@ -299,20 +288,119 @@ def test_partial_failure_in_middle_slice_keeps_only_prefix(tmp_path):
         tier.shutdown()
 
 
+def _spy_added(tier, monkeypatch):
+    added = []
+    real = tier._pool.add_tasks_to_current_job
+
+    def spy(tasks):
+        added.append(len(tasks))
+        return real(tasks)
+
+    monkeypatch.setattr(tier._pool, "add_tasks_to_current_job", spy)
+    return added
+
+
 def test_default_runs_each_job_as_one_task(tmp_path, monkeypatch):
     tier, _ = _make_tier(tmp_path, per_task=None, n_threads=4)
     try:
         keys = _store_all(tier, 4)
-        seen = []
-        real_enqueue = tier._pool.enqueue_load
-
-        def spy(job_id, n_tasks, tasks):
-            seen.append(n_tasks)
-            return real_enqueue(job_id, n_tasks, tasks)
-
-        monkeypatch.setattr(tier._pool, "enqueue_load", spy)
+        added = _spy_added(tier, monkeypatch)
         tier.submit_load(make_job(2, keys, [0, 1, 2, 3], is_promotion=True))
         assert all(r.success for r in drain(tier))
-        assert seen == [1]
+        assert added == []
+    finally:
+        tier.shutdown()
+
+
+def test_load_is_split_after_materialization(tmp_path, monkeypatch):
+    tier, _ = _make_tier(tmp_path, per_task=2, n_threads=4)
+    try:
+        keys = _store_all(tier, 7)
+        added = _spy_added(tier, monkeypatch)
+        tier.submit_load(make_job(2, keys, list(range(7)), is_promotion=True))
+        results = drain(tier)
+        assert len(results) == 1 and results[0].success
+        assert results[0].transfer_bytes == 7 * tier._block_size
+        # Slices [0,2) [2,4) [4,6) [6,7): the first runs in the materializing
+        # task, the other three are added to the job.
+        assert added == [3]
+    finally:
+        tier.shutdown()
+
+
+def test_waiting_materialization_holds_one_thread_only(tmp_path, monkeypatch):
+    """A job blocked on materialization must not park the other I/O threads:
+    an unrelated load still completes meanwhile."""
+    tier, _ = _make_tier(tmp_path, per_task=1, n_threads=2)
+    try:
+        keys = _store_all(tier, 6)
+        gate = threading.Event()
+        real = tier._materialize_under_lock
+
+        def blocked(job):
+            if job.job_id == 2:
+                gate.wait(10.0)
+            return real(job)
+
+        monkeypatch.setattr(tier, "_materialize_under_lock", blocked)
+        tier.submit_load(make_job(2, keys[:4], [0, 1, 2, 3], is_promotion=True))
+        tier.submit_load(make_job(3, keys[4:], [4, 5], is_promotion=True))
+        deadline = time.monotonic() + 5.0
+        done = []
+        while time.monotonic() < deadline and 3 not in done:
+            done += [r.job_id for r in tier.get_finished_jobs()]
+            time.sleep(0.01)
+        assert 3 in done and 2 not in done
+        gate.set()
+        done += [r.job_id for r in drain(tier)]
+        assert 2 in done
+    finally:
+        gate.set()
+        tier.shutdown()
+
+
+def test_slices_after_a_failure_skip_their_io(tmp_path, monkeypatch):
+    tier, _ = _make_tier(tmp_path, per_task=2, n_threads=1, n_write=0)
+    try:
+        keys = _store_all(tier, 8)
+        with open(tier.file_mapper.get_file_name(keys[1]), "wb") as f:
+            f.write(b"x" * 10)
+        calls = []
+        real_load = manager_mod.batch_load_block
+
+        def spy(paths, *a, **k):
+            calls.append(len(paths))
+            return real_load(paths, *a, **k)
+
+        monkeypatch.setattr(manager_mod, "batch_load_block", spy)
+        tier.submit_load(make_job(2, keys, list(range(8)), is_promotion=True))
+        results = drain(tier)
+        assert len(results) == 1 and not results[0].success
+        assert tuple(results[0].successful_keys) == (keys[0],)
+        # One thread: slice 0 runs and fails first, the three queued slices
+        # after it skip their reads.
+        assert calls == [2]
+    finally:
+        tier.shutdown()
+
+
+def test_failed_split_store_reports_no_count(tmp_path, monkeypatch):
+    tier, _ = _make_tier(tmp_path, per_task=2, n_threads=1)
+    try:
+        real_store = manager_mod.batch_store_block
+        n = {"calls": 0}
+
+        def flaky(paths, *a, **k):
+            n["calls"] += 1
+            if n["calls"] == 1:
+                raise OSError(28, "No space left on device")
+            return real_store(paths, *a, **k)
+
+        monkeypatch.setattr(manager_mod, "batch_store_block", flaky)
+        keys = [key(i) for i in range(4)]
+        tier.submit_store(make_job(1, keys, [0, 1, 2, 3]))
+        results = drain(tier)
+        assert len(results) == 1 and not results[0].success
+        assert results[0].transfer_bytes is None
     finally:
         tier.shutdown()

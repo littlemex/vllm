@@ -55,6 +55,11 @@ class JobState(Generic[_JobIdT]):
     def job_id(self) -> _JobIdT:
         return self._job_id
 
+    def add_tasks(self, n: int) -> None:
+        """Grow the job by `n` tasks; only from one of its running tasks."""
+        with self._lock:
+            self._n_tasks += n
+
     def task_done(
         self, success: bool, transfer_time: float
     ) -> tuple[bool, bool, float]:
@@ -91,6 +96,9 @@ class DualQueueThreadPool(Generic[_JobIdT]):
         self._threads: list[threading.Thread] = []
         self._finished_q: deque[FinishedJob[_JobIdT]] = deque()
         self._inflight_jobs = 0  # guarded by _condition
+        # The job and queue of the task running on each worker thread, for
+        # add_tasks_to_current_job().
+        self._current = threading.local()
 
         for i in range(n_read_threads):
             t = threading.Thread(
@@ -140,6 +148,27 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                 self._store_q.append((fn, state))
             self._condition.notify(n_tasks)
 
+    def add_tasks_to_current_job(self, tasks: list[Callable]) -> None:
+        """Add tasks to the job of the task calling this, from inside it.
+
+        Lets a task split its job once it knows the job's size (e.g. after
+        materializing a promotion). The job cannot finish while the calling
+        task runs, so its task count can still grow. The new tasks go to the
+        front of the job's queue, in order, so a started job finishes before
+        later jobs start, as with a single task per job.
+        """
+        state = getattr(self._current, "state", None)
+        queue = getattr(self._current, "queue", None)
+        if state is None or queue is None:
+            raise RuntimeError("add_tasks_to_current_job() called outside a task")
+        if not tasks:
+            return
+        state.add_tasks(len(tasks))
+        with self._condition:
+            for fn in reversed(tasks):
+                queue.appendleft((fn, state))
+            self._condition.notify(len(tasks))
+
     def get_finished(self) -> list[FinishedJob[_JobIdT]]:
         # No lock needed: deque is thread-safe for concurrent append/popleft,
         # and the manager is the sole popper.
@@ -184,7 +213,10 @@ class DualQueueThreadPool(Generic[_JobIdT]):
                     return
                 primary = self._load_q if load_priority else self._store_q
                 secondary = self._store_q if load_priority else self._load_q
-                task, state = primary.popleft() if primary else secondary.popleft()
+                queue = primary if primary else secondary
+                task, state = queue.popleft()
+            self._current.state = state
+            self._current.queue = queue
             try:
                 start_time = time.monotonic()
                 task()

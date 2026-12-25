@@ -14,6 +14,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
               (hash-based subdirectories to limit directory fan-out)
 """
 
+import functools
 import json
 import os
 import threading
@@ -83,35 +84,6 @@ def _split(n: int, per_task: int | None) -> list[range]:
     return [range(i, min(i + per_task, n)) for i in range(0, n, per_task)]
 
 
-def _split_even(n: int, n_parts: int) -> list[range]:
-    """Split `range(n)` into `n_parts` contiguous slices, some possibly empty."""
-    base, extra = divmod(n, n_parts)
-    out, start = [], 0
-    for i in range(n_parts):
-        stop = start + base + (1 if i < extra else 0)
-        out.append(range(start, stop))
-        start = stop
-    return out
-
-
-def _num_load_tasks(job: TransferJob, per_task: int | None) -> int:
-    """Tasks to enqueue for a load before its keys are known.
-
-    A promotion's keys are only available after materialization, which runs
-    on the pool thread, but the pool needs the task count up front. Size it
-    from the keys the job asked for; materialization can only shrink that set.
-    """
-    if not per_task:
-        return 1
-    requested = getattr(job, "requested_keys", None)
-    if requested is None:
-        try:
-            requested = job.keys
-        except ValueError:
-            return 1
-    return max(1, len(_split(len(requested), per_task)))
-
-
 def _loaded_prefix(slice_loaded: list[int], slices: list[range]) -> int:
     """Number of leading keys loaded: full slices up to the first short one."""
     total = 0
@@ -120,27 +92,6 @@ def _loaded_prefix(slice_loaded: list[int], slices: list[range]) -> int:
         if loaded < len(sl):
             break
     return total
-
-
-class _MaterializeOnce:
-    """Runs a job's materialization exactly once across its tasks.
-
-    The first task to arrive materializes; the others wait for it and share
-    the outcome.
-    """
-
-    __slots__ = ("_lock", "_result")
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._result: bool | None = None
-
-    def run(self, materialize) -> bool:
-        with self._lock:
-            if self._result is None:
-                self._result = False
-                self._result = materialize()
-            return self._result
 
 
 class FileSystemTierManager(SecondaryTierManager):
@@ -322,13 +273,56 @@ class FileSystemTierManager(SecondaryTierManager):
     def submit_load(self, job_metadata: TransferJob) -> None:
         job_id = job_metadata.job_id
         record = self._job_records[job_id] = _JobRecord(job_metadata)
+        # Keys of the materialized job and their primary-tier offsets, filled
+        # by the first task.
+        keys: list[OffloadKey] = []
+        offsets: list[int] = []
+        # Start index of the earliest slice that failed so far. A slice past
+        # it cannot extend the loaded prefix, so it skips its I/O.
+        first_failed = [-1]
+        fail_lock = threading.Lock()
 
-        n_tasks = _num_load_tasks(job_metadata, self._blocks_per_io_task)
-        once = _MaterializeOnce()
-        materialized_keys: list[OffloadKey] = []
-        materialized_offsets: list[int] = []
+        def load_slice(idx: int, sl: range) -> None:
+            assert record.slice_loaded is not None
+            with fail_lock:
+                if first_failed[0] >= 0 and sl.start > first_failed[0]:
+                    return
+            # TODO (varun): Path generation is expensive. Consider doing in
+            # Scheduler thread.
+            paths = [
+                self.file_mapper.get_file_name(k) for k in keys[sl.start : sl.stop]
+            ]
+            try:
+                batch_load_block(
+                    paths,
+                    self._primary_kv_view,
+                    offsets[sl.start : sl.stop],
+                    self._block_size,
+                    self._use_o_direct,
+                )
+                record.slice_loaded[idx] = len(paths)
+            except OSError as exc:
+                # Runs on the pool worker thread. Record how many blocks this
+                # slice loaded before the failure so get_finished_jobs can
+                # keep the loaded prefix; this write precedes task_done, so
+                # the scheduler reads it safely under the GIL once the
+                # finished queue hands back this job.
+                record.slice_loaded[idx] = getattr(exc, "num_succeeded", 0)
+                with fail_lock:
+                    if first_failed[0] < 0 or sl.start < first_failed[0]:
+                        first_failed[0] = sl.start
+                # Surfaces errno (e.g. EMFILE "Too many open files") for
+                # both the C and Python load paths.
+                logger.debug(
+                    "Load of %d blocks for job %s failed at block %d: %s",
+                    len(paths),
+                    job_id,
+                    sl.start + record.slice_loaded[idx],
+                    exc,
+                )
+                raise
 
-        def materialize() -> bool:
+        def load_task() -> None:
             try:
                 materialized = self._materialize_under_lock(job_metadata)
             except Exception as exc:
@@ -336,67 +330,29 @@ class FileSystemTierManager(SecondaryTierManager):
                 # to the scheduler thread.
                 self._job_errors[job_id] = exc
                 raise
-            if materialized:
-                # keys/chunk_ids are valid only after materialization; copy
-                # them once so every task slices the same sequences.
-                materialized_keys.extend(job_metadata.keys)
-                materialized_offsets.extend(
-                    int(cid) * self._block_size for cid in job_metadata.chunk_ids
+            if not materialized:
+                return
+
+            # keys/chunk_ids are valid only after materialization, so the job
+            # is split here, on the pool thread, rather than at submit.
+            keys.extend(job_metadata.keys)
+            offsets.extend(
+                int(cid) * self._block_size for cid in job_metadata.chunk_ids
+            )
+            assert len(keys) == len(offsets)
+            slices = _split(len(keys), self._blocks_per_io_task)
+            record.slices = slices
+            record.slice_loaded = [0] * len(slices)
+            if len(slices) > 1:
+                self._pool.add_tasks_to_current_job(
+                    [
+                        functools.partial(load_slice, i, sl)
+                        for i, sl in enumerate(slices[1:], start=1)
+                    ]
                 )
-                assert len(materialized_keys) == len(materialized_offsets)
-                record.slices = _split_even(len(materialized_keys), n_tasks)
-                record.slice_loaded = [0] * n_tasks
-            return materialized
+            load_slice(0, slices[0])
 
-        def make_load_task(idx: int):
-            def load_task() -> None:
-                if not once.run(materialize):
-                    return
-                assert record.slice_loaded is not None and record.slices is not None
-                sl = record.slices[idx]
-                if not sl:
-                    return
-                # TODO (varun): Path generation is expensive. Consider doing in
-                # Scheduler thread.
-                paths = [
-                    self.file_mapper.get_file_name(k)
-                    for k in materialized_keys[sl.start : sl.stop]
-                ]
-                offsets = materialized_offsets[sl.start : sl.stop]
-                try:
-                    batch_load_block(
-                        paths,
-                        self._primary_kv_view,
-                        offsets,
-                        self._block_size,
-                        self._use_o_direct,
-                    )
-                    record.slice_loaded[idx] = len(paths)
-                except OSError as exc:
-                    # Runs on the pool worker thread. Record how many blocks
-                    # this slice loaded before the failure so get_finished_jobs
-                    # can keep the loaded prefix; this write precedes task_done,
-                    # so the scheduler reads it safely under the GIL once the
-                    # finished queue hands back this job.
-                    record.slice_loaded[idx] = getattr(exc, "num_succeeded", 0)
-                    # Surfaces errno (e.g. EMFILE "Too many open files") for
-                    # both the C and Python load paths.
-                    logger.debug(
-                        "Load of %d blocks for job %s failed at block %d: %s",
-                        len(paths),
-                        job_id,
-                        sl.start + record.slice_loaded[idx],
-                        exc,
-                    )
-                    raise
-
-            return load_task
-
-        self._pool.enqueue_load(
-            job_id,
-            n_tasks,
-            [make_load_task(i) for i in range(n_tasks)],
-        )
+        self._pool.enqueue_load(job_id, 1, [load_task])
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
@@ -410,6 +366,11 @@ class FileSystemTierManager(SecondaryTierManager):
             job_id = finished.job_id
             record = self._job_records.pop(job_id)
 
+            if not record.job.is_promotion and not finished.success:
+                # Slices of a failed store may have written blocks in any
+                # order; their sum is not a prefix, so report no count, as a
+                # failed single-task store did.
+                record.transferred_blocks = None
             if record.slice_loaded is not None:
                 assert record.slices is not None
                 record.transferred_blocks = _loaded_prefix(
