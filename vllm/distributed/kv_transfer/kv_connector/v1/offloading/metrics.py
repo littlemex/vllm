@@ -52,6 +52,8 @@ class _ConnectorMetricName:
 
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_lookup_sync_delay_seconds"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
+    LOOKUP_DEFERRED_ROUNDS = "vllm:kv_offload_lookup_deferred_rounds"
+    LOOKUP_PRIMARY_HITS_LOST = "vllm:kv_offload_lookup_primary_hits_lost"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
     DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
     READY = "vllm:kv_offload_ready"
@@ -140,6 +142,14 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 10,
             ),
         ),
+        _ConnectorMetricName.LOOKUP_DEFERRED_ROUNDS: OffloadingHistogramMetadata(
+            documentation=(
+                "Histogram of how many times a request's offload lookup "
+                "deferred before it resolved, or the request finished; over "
+                "the same span as the async lookup delay."
+            ),
+            buckets=(1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 64, 128),
+        ),
         _ConnectorMetricName.READY: OffloadingGaugeMetadata(
             documentation=(
                 "1 once the connector looks up and stores KV, else 0. Under "
@@ -150,6 +160,15 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
             documentation=(
                 "Number of KV offload store allocation attempts that failed."
             ),
+        ),
+        _ConnectorMetricName.LOOKUP_PRIMARY_HITS_LOST: OffloadingCounterMetadata(
+            documentation=(
+                "Keys a deferred request saw as primary-tier hits in one "
+                "lookup and not in a later one, each counted once, labeled "
+                "by the later result (hit_pending: left the primary tier with "
+                "a secondary copy remaining; miss; retry)."
+            ),
+            labelnames=("later",),
         ),
         _ConnectorMetricName.DROPPED_CHUNKS: OffloadingCounterMetadata(
             documentation=(

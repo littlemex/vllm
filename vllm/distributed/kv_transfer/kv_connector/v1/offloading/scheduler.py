@@ -121,14 +121,139 @@ class _LookupProbe:
     # OffloadingManager.prefix_lookup_window()). The sparse groups then wait
     # for the full-attention prefix to converge before they scan.
     lookup_window_active: bool = False
+    # The result of each key the walk asked, on scheduling probes (see
+    # _LookupWindowStats); None otherwise.
+    asked: dict[OffloadKey, LookupResult] | None = None
 
 
-def _note_lookup_window(probe: _LookupProbe) -> None:
+# Label of a lost primary hit, by the result of the later lookup.
+_LOST_HIT_LABELS = {
+    LookupResult.HIT_PENDING: "hit_pending",
+    LookupResult.MISS: "miss",
+    LookupResult.RETRY: "retry",
+}
+_LOST_HIT_LABELS_BY_NAME = tuple(_LOST_HIT_LABELS.values())
+
+
+class _LookupWindowStats:
+    """Counters of the lookup window, logged once a minute while in use, and
+    primary-tier hits a deferred request loses between its lookups.
+
+    Observation only: nothing here changes what a lookup asks or returns.
+    """
+
+    LOG_INTERVAL_S = 60.0
+
+    def __init__(self) -> None:
+        # Set by the first window a manager returns; until then no window
+        # counter moves and nothing is logged. Lost primary hits are tracked
+        # either way, so a run without the window gives the control value.
+        self.in_use = False
+        self._last_log = time.monotonic()
+        # Keys each deferred request saw as primary-tier hits in earlier
+        # lookups, to count the ones a later lookup no longer finds there.
+        self.seen_hits: dict[ReqId, set[OffloadKey]] = {}
+        self.reset()
+
+    def reset(self) -> None:
+        # Per scan kind ("prefix", "sparse"): windows given, scans cut short,
+        # sum and max of the windows.
+        self.windows = {"prefix": 0, "sparse": 0}
+        self.cut = {"prefix": 0, "sparse": 0}
+        self.window_sum = {"prefix": 0, "sparse": 0}
+        self.window_max = {"prefix": 0, "sparse": 0}
+        # Passes in which the sparse groups waited for the prefix.
+        self.sparse_held = 0
+        # Keys a request saw as primary-tier hits in an earlier lookup and
+        # not in a later one, by the later result: HIT_PENDING (left the
+        # primary tier, a secondary copy remains), MISS, RETRY.
+        self.lost_primary_hits = {name: 0 for name in _LOST_HIT_LABELS_BY_NAME}
+        self.resolved_requests = 0
+
+    def note_window(self, kind: str, window: int) -> None:
+        self.in_use = True
+        self.windows[kind] += 1
+        self.window_sum[kind] += window
+        self.window_max[kind] = max(self.window_max[kind], window)
+
+    def observe_lookup(
+        self, req_id: ReqId, probe: _LookupProbe, resolved: bool
+    ) -> dict[str, int]:
+        """Track one lookup; return its newly lost primary hits by label."""
+        lost_by_label: dict[str, int] = {}
+        if probe.asked is None:
+            return lost_by_label
+        previous = self.seen_hits.get(req_id) or set()
+        # Each key is counted once: the first lookup that no longer finds it.
+        lost = set()
+        for key in previous:
+            result = probe.asked.get(key)
+            if result is None or result is LookupResult.HIT:
+                continue
+            lost.add(key)
+            label = _LOST_HIT_LABELS[result]
+            lost_by_label[label] = lost_by_label.get(label, 0) + 1
+            self.lost_primary_hits[label] += 1
+        if resolved:
+            self.seen_hits.pop(req_id, None)
+            self.resolved_requests += 1
+            return lost_by_label
+        hits = {k for k, r in probe.asked.items() if r is LookupResult.HIT}
+        self.seen_hits[req_id] = (previous - lost) | hits
+        return lost_by_label
+
+    def forget(self, req_id: ReqId) -> None:
+        self.seen_hits.pop(req_id, None)
+
+    def maybe_log(self) -> None:
+        now = time.monotonic()
+        if not self.in_use or now - self._last_log < self.LOG_INTERVAL_S:
+            return
+        elapsed = now - self._last_log
+        self._last_log = now
+        parts = []
+        for kind in ("prefix", "sparse"):
+            n = self.windows[kind]
+            mean = self.window_sum[kind] / n if n else 0.0
+            parts.append(
+                f"{kind}_windows={n} {kind}_cut={self.cut[kind]} "
+                f"{kind}_window_mean={mean:.1f} "
+                f"{kind}_window_max={self.window_max[kind]}"
+            )
+        logger.info(
+            "Lookup window stats over %.0f s: %s sparse_held=%d "
+            "lost_primary_hits_pending=%d lost_primary_hits_miss=%d "
+            "lost_primary_hits_retry=%d resolved_requests=%d "
+            "tracked_requests=%d",
+            elapsed,
+            " ".join(parts),
+            self.sparse_held,
+            self.lost_primary_hits["hit_pending"],
+            self.lost_primary_hits["miss"],
+            self.lost_primary_hits["retry"],
+            self.resolved_requests,
+            len(self.seen_hits),
+        )
+        self.reset()
+
+
+def _note_lookup_window(
+    scheduler, probe: _LookupProbe, kind: str, window: int
+) -> None:
     probe.lookup_window_active = True
+    stats = getattr(scheduler, "_window_stats", None)
+    if stats is not None:
+        stats.note_window(kind, window)
     logger.info_once(
         "Lookup window in use: a lookup scan stops asking a window of keys "
         "past its first unresolved one."
     )
+
+
+def _note_window_cut(scheduler, kind: str) -> None:
+    stats = getattr(scheduler, "_window_stats", None)
+    if stats is not None:
+        stats.cut[kind] += 1
 
 
 def _manager_lookup(
@@ -142,8 +267,12 @@ def _manager_lookup(
     # blocking-lookup metrics. Omitting the argument on the normal path also
     # keeps simple manager doubles working.
     if probe.scheduling:
-        return scheduler.manager.lookup(key, req_context)
-    return scheduler.manager.lookup(key, req_context, record_sync=False)
+        result = scheduler.manager.lookup(key, req_context)
+    else:
+        result = scheduler.manager.lookup(key, req_context, record_sync=False)
+    if probe.asked is not None:
+        probe.asked[key] = result
+    return result
 
 
 def _create_req_context(req: Request) -> ReqContext:
@@ -305,6 +434,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # it cannot write.
         self.access_mode: OffloadAccessMode = spec.access_mode
         self._connector_stats = OffloadingConnectorStats()
+        self._window_stats = _LookupWindowStats()
         self._manager_results = _ManagerResults()
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -501,6 +631,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             _ConnectorMetricName.LOOKUP_ASYNC_DELAY,
             time.monotonic() - start_time,
         )
+        self._connector_stats.observe_histogram(
+            _ConnectorMetricName.LOOKUP_DEFERRED_ROUNDS,
+            req_status.deferred_lookup_rounds,
+        )
+        req_status.deferred_lookup_rounds = 0
 
     def _generate_job_id(self) -> int:
         job_id = self._job_counter
@@ -517,6 +652,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
         del self._req_status[req_id]
+        self._window_stats.forget(req_id)
         self._events_tracker.on_request_removed(req_id)
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
@@ -543,6 +679,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         stop_idx: int | None = None
         for local_idx, key in enumerate(keys):
             if stop_idx is not None and local_idx >= stop_idx:
+                _note_window_cut(self, "prefix")
                 break
             result = _manager_lookup(self, key, req_context, probe=probe)
             match result:
@@ -576,7 +713,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                             local_idx, req_context
                         )
                         if window is not None:
-                            _note_lookup_window(probe)
+                            _note_lookup_window(self, probe, "prefix", window)
                             stop_idx = local_idx + max(1, window)
                     in_readable_prefix = False
                     defer_lookup = True
@@ -607,6 +744,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         stop_idx: int | None = None
         for idx in range(len(keys) - 1, -1, -1):
             if stop_idx is not None and idx <= stop_idx:
+                _note_window_cut(self, "sparse")
                 break
             match _manager_lookup(self, keys[idx], req_context, probe=probe):
                 case LookupResult.HIT:
@@ -628,7 +766,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                             len(keys) - 1 - idx, req_context
                         )
                         if window is not None:
-                            _note_lookup_window(probe)
+                            _note_lookup_window(self, probe, "sparse", window)
                             stop_idx = idx - max(1, window)
                     defer_lookup = True
                     consecutive_hits = 0
@@ -778,6 +916,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         probe.readable_full_attention_boundary = readable_tokens
                 else:
                     if full_attention_deferred and probe.lookup_window_active:
+                        stats = getattr(self, "_window_stats", None)
+                        if stats is not None:
+                            stats.sparse_held += 1
                         # A windowed full-attention scan converges over more
                         # rounds than an unwindowed one. Scanning the sparse
                         # groups meanwhile would ask their keys against a
@@ -880,6 +1021,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         *,
         probe: _LookupProbe,
     ) -> int | None:
+        window_stats = (
+            getattr(self, "_window_stats", None) if probe.scheduling else None
+        )
+        if window_stats is not None and probe.asked is None:
+            probe.asked = {}
         complete_hit, full_attention_hit_boundary = self._lookup_complete_chunks(
             req_status, max_num_new_tokens, probe=probe
         )
@@ -902,6 +1048,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._maybe_register_shared_prefix_junction(
                     req_status, junction_boundary, num_hit_tokens
                 )
+        if window_stats is not None:
+            lost = window_stats.observe_lookup(
+                req_status.req.request_id, probe, num_hit_tokens is not None
+            )
+            for label, count in lost.items():
+                self._connector_stats.increase_counter(
+                    _ConnectorMetricName.LOOKUP_PRIMARY_HITS_LOST,
+                    count,
+                    (label,),
+                )
+            window_stats.maybe_log()
         return num_hit_tokens
 
     def _lookup_partial_tail_hit(
@@ -1211,6 +1368,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if num_hit_tokens is None:
                 if req_status.deferred_lookup_start_time is None:
                     req_status.deferred_lookup_start_time = lookup_start
+                req_status.deferred_lookup_rounds += 1
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
         if num_hit_tokens == 0:
