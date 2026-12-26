@@ -293,7 +293,17 @@ class NixlClientDataPlane(ClientDataPlane):
             (self._base + start, min(self.segment_bytes, size - start), 0, "")
             for start in range(0, size, self.segment_bytes)
         ]
+        logger.info(
+            "memsrv client: registering %d bytes as %d segment(s) of up to %d",
+            size,
+            len(descs),
+            self.segment_bytes,
+        )
+        start = time.monotonic()
         self._reg = self._agent.register_memory(descs, "DRAM")
+        logger.info(
+            "memsrv client: registered in %.3f s", time.monotonic() - start
+        )
         self._remote: str | None = None
         self._addrs: np.ndarray | None = None
 

@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import os
+import sys
 import time
 
 import numpy as np
@@ -47,6 +49,17 @@ def _run_jobs(io: IoLoop, specs: list[JobSpec]) -> tuple[float, int, int]:
     return time.monotonic() - start, ok, nbytes
 
 
+def _primary_buffer(num_chunks: int, chunk_bytes: int, hugepages: str) -> np.ndarray:
+    """The engine-side buffer, optionally on transparent huge pages."""
+    nbytes = num_chunks * chunk_bytes
+    if hugepages == "none":
+        return np.zeros((num_chunks, chunk_bytes), dtype=np.uint8)
+    mm = mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    if hasattr(mmap, "MADV_HUGEPAGE"):
+        mm.madvise(mmap.MADV_HUGEPAGE)
+    return np.frombuffer(mm, dtype=np.uint8).reshape(num_chunks, chunk_bytes)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--endpoint", required=True)
@@ -62,19 +75,47 @@ def main() -> None:
     p.add_argument("--descriptor-bytes", type=_ints, default=[8 << 20])
     p.add_argument("--request-bytes", type=_ints, default=[32 << 20])
     p.add_argument(
+        "--hugepages",
+        choices=("none", "thp"),
+        default="none",
+        help="back the primary buffer with transparent huge pages",
+    )
+    p.add_argument(
+        "--registration-mib",
+        type=int,
+        default=0,
+        help="register the primary buffer in segments of this size (0: one)",
+    )
+    p.add_argument(
         "--scatter",
         action="store_true",
         help="use non-contiguous primary chunks (no local merging)",
     )
     args = p.parse_args()
 
-    primary = np.zeros((args.primary_chunks, args.chunk_bytes), dtype=np.uint8)
+    primary = _primary_buffer(args.primary_chunks, args.chunk_bytes, args.hugepages)
     primary[:] = (np.arange(args.chunk_bytes) % 251).astype(np.uint8)
     view = memoryview(primary)
     if args.data_plane == "nixl":
         preload_libcuda(args.preload_libcuda)
+        start = time.monotonic()
         dp = NixlClientDataPlane(
-            view, agent_name=f"memsrv-bench-{os.getpid()}", backend=args.backend
+            view,
+            agent_name=f"memsrv-bench-{os.getpid()}",
+            backend=args.backend,
+            registration_bytes=args.registration_mib << 20,
+        )
+        print(
+            json.dumps(
+                {
+                    "registered_bytes": view.nbytes,
+                    "segment_bytes": dp.segment_bytes,
+                    "hugepages": args.hugepages,
+                    "register_s": round(time.monotonic() - start, 3),
+                }
+            ),
+            file=sys.stderr,
+            flush=True,
         )
         segment = dp.segment_bytes
     else:
