@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, ClassVar
 from typing_extensions import override
 
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.async_lookup import LookupConfig
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -131,6 +132,11 @@ class FileSystemTierManager(SecondaryTierManager):
         backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         blocks_per_io_task: int | None = None,
+        lookup_workers: int = 1,
+        lookup_chunk_keys: int = 0,
+        lookup_deadline_s: float | None = None,
+        lookup_max_pending_keys: int = 0,
+        lookup_stats_log_interval_s: float = 60.0,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -154,6 +160,15 @@ class FileSystemTierManager(SecondaryTierManager):
             that the thread pool runs in parallel, so one long request uses
             several I/O threads instead of one. None (default) runs each job
             as a single task.
+        lookup_workers: Threads checking whether block files exist.
+        lookup_chunk_keys: Keys per existence-check job (0: one job per
+            request per step).
+        lookup_deadline_s: Seconds a request waits for its existence checks
+            before treating unresolved blocks as absent (None: no limit).
+        lookup_max_pending_keys: Unresolved checks beyond this many are not
+            started and read as absent (0: no limit).
+        lookup_stats_log_interval_s: Interval of the existence-check
+            statistics log line (0: never).
 
         """
         super().__init__(
@@ -229,7 +244,17 @@ class FileSystemTierManager(SecondaryTierManager):
             thread_name_prefix="vllm_kv_py_fs",
         )
 
-        self._lookup_manager = FsAsyncLookupManager(self.file_mapper, self.tier_type)
+        self._lookup_manager = FsAsyncLookupManager(
+            self.file_mapper,
+            self.tier_type,
+            config=LookupConfig.from_kwargs(
+                lookup_workers=lookup_workers,
+                lookup_chunk_keys=lookup_chunk_keys,
+                lookup_deadline_s=lookup_deadline_s,
+                lookup_max_pending_keys=lookup_max_pending_keys,
+                lookup_stats_log_interval_s=lookup_stats_log_interval_s,
+            ),
+        )
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
 

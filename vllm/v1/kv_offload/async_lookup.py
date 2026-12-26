@@ -31,14 +31,26 @@ flush() is called once per step from the tier's on_schedule_end(), posting
 the entire batch as a single queue item so the background thread sees one
 batch per step.
 Results are drained on the first lookup after each flush, at flush(), and
-after worker shutdown. In-flight lookups with no remaining request references
+after worker shutdown.
+
+Probing is parallel when configured (`LookupConfig`): flush() splits each
+request's keys into jobs of at most `chunk_keys` keys, interleaved across
+requests so one long prompt does not hold back short ones, and `workers`
+threads probe them. Results are still applied only on the scheduler thread.
+A request whose keys stay unresolved past `deadline_s` sees them as absent
+(the key stays pending for other requests). With `max_pending_keys`, keys
+beyond that many unresolved ones are not probed and read as absent. The
+defaults (one worker, one job per request, no deadline, no bound) are the
+original behaviour. In-flight lookups with no remaining request references
 are retained until drained or reset, allowing new requests to share
 the same probe; a successful store drops such an orphan instead (see
 mark_present()).
 """
 
+import itertools
 import queue
 import threading
+import time
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
@@ -67,6 +79,84 @@ class LookupState:
     # marked missing after a failed load.
     result: bool | None = None
     request_ids: set[str] = field(default_factory=set)  # requests asking for the lookup
+    # Context of the latest asker, to probe again if a cancelled probe's key
+    # is asked for again.
+    req_context: ReqContext | None = None
+
+
+@dataclass(frozen=True)
+class LookupConfig:
+    """How a tier probes for existence (see the module docstring)."""
+
+    workers: int = 1
+    # Keys per job; 0 keeps one job per request.
+    chunk_keys: int = 0
+    # Seconds a request waits for its keys before treating them as absent.
+    deadline_s: float | None = None
+    # Unresolved keys beyond this many are not probed (0: no bound).
+    max_pending_keys: int = 0
+    # Log the probe statistics at most this often (0: never).
+    stats_log_interval_s: float = 60.0
+
+    def __post_init__(self) -> None:
+        if self.workers < 1:
+            raise ValueError(f"lookup workers must be >= 1, got {self.workers}")
+        if self.chunk_keys < 0 or self.max_pending_keys < 0:
+            raise ValueError("lookup chunk_keys and max_pending_keys must be >= 0")
+        if self.deadline_s is not None and self.deadline_s <= 0:
+            raise ValueError(f"lookup deadline_s must be > 0, got {self.deadline_s}")
+        if self.stats_log_interval_s < 0:
+            raise ValueError("lookup stats_log_interval_s must be >= 0")
+
+    @classmethod
+    def from_kwargs(
+        cls,
+        lookup_workers: int = 1,
+        lookup_chunk_keys: int = 0,
+        lookup_deadline_s: float | None = None,
+        lookup_max_pending_keys: int = 0,
+        lookup_stats_log_interval_s: float = 60.0,
+    ) -> "LookupConfig":
+        """From a tier's `lookup_*` settings."""
+        return cls(
+            workers=lookup_workers,
+            chunk_keys=lookup_chunk_keys,
+            deadline_s=lookup_deadline_s,
+            max_pending_keys=lookup_max_pending_keys,
+            stats_log_interval_s=lookup_stats_log_interval_s,
+        )
+
+
+@dataclass(slots=True)
+class _ProbeJob:
+    req_context: ReqContext
+    entries: list[tuple[OffloadKey, int]]
+    enqueued_at: float
+    # Keys of this job still asked for by some request; at 0 the job is
+    # cancelled and the worker skips the probe.
+    live: int = 0
+    cancelled: bool = False
+
+
+class _ProbeStats:
+    """Counters shared by the workers and the scheduler thread."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        self.jobs = 0
+        self.keys = 0
+        self.hits = 0
+        self.errors = 0
+        self.cancelled_jobs = 0
+        self.queue_wait_sum = 0.0
+        self.queue_wait_max = 0.0
+        self.probe_sum = 0.0
+        self.probe_max = 0.0
+        self.expired_keys = 0
+        self.shed_keys = 0
 
 
 class AsyncLookupManager(ABC):
@@ -90,8 +180,18 @@ class AsyncLookupManager(ABC):
     def __init__(
         self,
         tier_type: str,
+        config: LookupConfig | None = None,
     ) -> None:
         self._tier_type = tier_type
+        self._config = config or LookupConfig()
+        # req_id -> time of its first lookup, for the deadline.
+        self._req_started: dict[str, float] = {}
+        # In-flight key -> its job, to cancel a job nobody waits for.
+        self._inflight_jobs: dict[OffloadKey, _ProbeJob] = {}
+        # Keys not resolved yet (pending or in flight).
+        self._num_unresolved = 0
+        self._stats = _ProbeStats()
+        self._last_stats_log = time.monotonic()
 
         # key → LookupState; scheduler-owned, no lock needed.
         self._lookup_state: dict[OffloadKey, LookupState] = {}
@@ -105,11 +205,9 @@ class AsyncLookupManager(ABC):
         # Flushed as one queue item per step by flush().
         self._lookup_batch: list[tuple[OffloadKey, ReqContext, int]] = []
 
-        # Scheduler → worker: one full step's batch per item.
-        # None is used as a shutdown sentinel.
-        self._lookup_queue: queue.SimpleQueue[
-            list[tuple[OffloadKey, ReqContext, int]] | None
-        ] = queue.SimpleQueue()
+        # Scheduler → workers: probe jobs, in the order they should run.
+        # None is used as a shutdown sentinel (one per worker).
+        self._lookup_queue: queue.SimpleQueue[_ProbeJob | None] = queue.SimpleQueue()
 
         # Worker → scheduler: completed request-group result batches.
         # Each item is a list of (key, generation) pairs and the parallel hits.
@@ -119,12 +217,17 @@ class AsyncLookupManager(ABC):
         ] = queue.SimpleQueue()
         self._need_to_drain: bool = False
 
-        self._thread = threading.Thread(
-            target=self._worker,
-            name=f"vllm_offloading_lookup_{tier_type}",
-            daemon=True,
-        )
-        self._thread.start()
+        self._threads = [
+            threading.Thread(
+                target=self._worker,
+                name=f"vllm_offloading_lookup_{tier_type}_{i}",
+                daemon=True,
+            )
+            for i in range(self._config.workers)
+        ]
+        for thread in self._threads:
+            thread.start()
+        self._thread = self._threads[0]
 
     @abstractmethod
     def batch_lookup(
@@ -157,14 +260,34 @@ class AsyncLookupManager(ABC):
             self.drain_results()
             self._need_to_drain = False
         req_id = req_context.req_id
+        cfg = self._config
+        if cfg.deadline_s is not None:
+            started = self._req_started.setdefault(req_id, time.monotonic())
         state = self._lookup_state.get(key)
         if state is None:
+            if cfg.max_pending_keys and self._num_unresolved >= cfg.max_pending_keys:
+                # Too much unresolved already: do not queue more probing.
+                with self._stats.lock:
+                    self._stats.shed_keys += 1
+                return False
             state = LookupState(generation=self._next_generation)
             self._next_generation += 1
             self._lookup_state[key] = state
             self._lookup_batch.append((key, req_context, state.generation))
+            self._num_unresolved += 1
         state.request_ids.add(req_id)
+        state.req_context = req_context
         self._req_keys.setdefault(req_id, set()).add(key)
+        if (
+            state.result is None
+            and cfg.deadline_s is not None
+            and time.monotonic() - started > cfg.deadline_s
+        ):
+            # This request waited long enough: absent for it, still pending
+            # for others.
+            with self._stats.lock:
+                self._stats.expired_keys += 1
+            return False
         return state.result
 
     def flush(self) -> None:
@@ -180,16 +303,39 @@ class AsyncLookupManager(ABC):
         self._need_to_drain = True
         batch = self._lookup_batch
         self._lookup_batch = []
-        in_flight_batch = []
+        # Group by request, in first-seen order.
+        groups: dict[str, tuple[ReqContext, list[tuple[OffloadKey, int]]]] = {}
         for key, req_context, generation in batch:
             state = self._lookup_state.get(key)
             if state is None or state.generation != generation:
                 continue
             assert state.phase is LookupPhase.PENDING
             state.phase = LookupPhase.IN_FLIGHT
-            in_flight_batch.append((key, req_context, generation))
-        if in_flight_batch:
-            self._lookup_queue.put(in_flight_batch)
+            req_id = req_context.req_id
+            if req_id not in groups:
+                groups[req_id] = (req_context, [])
+            groups[req_id][1].append((key, generation))
+        now = time.monotonic()
+        size = self._config.chunk_keys
+        chunked = [
+            [
+                _ProbeJob(ctx, entries[i : i + size], now)
+                for i in range(0, len(entries), size)
+            ]
+            if size
+            else [_ProbeJob(ctx, entries, now)]
+            for ctx, entries in groups.values()
+        ]
+        # Round-robin across requests.
+        for round_jobs in itertools.zip_longest(*chunked):
+            for job in round_jobs:
+                if job is None:
+                    continue
+                job.live = len(job.entries)
+                for key, _ in job.entries:
+                    self._inflight_jobs[key] = job
+                self._lookup_queue.put(job)
+        self._maybe_log_stats(now)
 
     def drain_results(self) -> None:
         """Apply pending worker results to _lookup_state.
@@ -211,10 +357,22 @@ class AsyncLookupManager(ABC):
                 state = self._lookup_state.get(key)
                 if state is None or state.generation != generation:
                     continue
+                self._inflight_jobs.pop(key, None)
                 if not state.request_ids:
                     del self._lookup_state[key]
+                    self._num_unresolved -= 1
                     continue
                 assert state.phase is LookupPhase.IN_FLIGHT
+                if result is None:
+                    # Cancelled before probing, then asked for again: probe it
+                    # again under a new generation.
+                    assert state.req_context is not None
+                    state.generation = self._next_generation
+                    self._next_generation += 1
+                    state.phase = LookupPhase.PENDING
+                    self._lookup_batch.append((key, state.req_context, state.generation))
+                    continue
+                self._num_unresolved -= 1
                 # Each lookup generation is enqueued exactly once. A matching
                 # generation must not receive a second result; stale
                 # generations were discarded above.
@@ -256,8 +414,12 @@ class AsyncLookupManager(ABC):
             state = self._lookup_state.get(key)
             if state is None or state.result is True:
                 continue
+            unresolved = state.phase is not LookupPhase.RESOLVED
             if not state.request_ids:
                 del self._lookup_state[key]
+                if unresolved:
+                    self._num_unresolved -= 1
+                self._forget_inflight(key)
                 continue
             # Generations are opaque identity tokens compared for equality
             # only, so bumping one key cannot affect another key's results.
@@ -265,6 +427,9 @@ class AsyncLookupManager(ABC):
             self._next_generation += 1
             state.result = True
             state.phase = LookupPhase.RESOLVED
+            if unresolved:
+                self._num_unresolved -= 1
+            self._forget_inflight(key)
 
     def cleanup(self, req_id: str) -> None:
         """Release request references, retaining in-flight lookups.
@@ -272,11 +437,23 @@ class AsyncLookupManager(ABC):
         Called from the tier's on_request_finished(). Uses the reverse
         index to visit only keys associated with this request.
         """
+        self._req_started.pop(req_id, None)
         for key in self._req_keys.pop(req_id, ()):
             state = self._lookup_state[key]
             state.request_ids.discard(req_id)
-            if not state.request_ids and state.phase is not LookupPhase.IN_FLIGHT:
-                del self._lookup_state[key]
+            if state.request_ids:
+                continue
+            if state.phase is LookupPhase.IN_FLIGHT:
+                job = self._inflight_jobs.get(key)
+                if job is not None:
+                    job.live -= 1
+                    if job.live <= 0:
+                        # Nobody waits for any key of the job: skip probing.
+                        job.cancelled = True
+                continue
+            if state.phase is LookupPhase.PENDING:
+                self._num_unresolved -= 1
+            del self._lookup_state[key]
 
     def reset(self) -> None:
         """Discard cached and outstanding probes without waiting for the worker."""
@@ -284,47 +461,108 @@ class AsyncLookupManager(ABC):
         self._lookup_state.clear()
         self._req_keys.clear()
         self._lookup_batch.clear()
+        self._req_started.clear()
+        for job in self._inflight_jobs.values():
+            job.cancelled = True
+        self._inflight_jobs.clear()
+        self._num_unresolved = 0
 
     def shutdown(self) -> None:
         """Stop the worker thread and drain completed lookups."""
-        self._lookup_queue.put(None)  # unblock _worker from _lookup_queue.get()
-        self._thread.join()
+        for _ in self._threads:
+            self._lookup_queue.put(None)  # unblock each worker's get()
+        for thread in self._threads:
+            thread.join()
         self.drain_results()
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _forget_inflight(self, key: OffloadKey) -> None:
+        job = self._inflight_jobs.pop(key, None)
+        if job is not None:
+            job.live -= 1
+            if job.live <= 0:
+                job.cancelled = True
+
+    def _maybe_log_stats(self, now: float) -> None:
+        interval = self._config.stats_log_interval_s
+        if interval <= 0 or now - self._last_stats_log < interval:
+            return
+        elapsed = now - self._last_stats_log
+        self._last_stats_log = now
+        st = self._stats
+        with st.lock:
+            if not (st.jobs or st.expired_keys or st.shed_keys):
+                return
+            jobs = max(st.jobs, 1)
+            line = (
+                f"jobs={st.jobs} keys={st.keys} hits={st.hits} "
+                f"errors={st.errors} cancelled_jobs={st.cancelled_jobs} "
+                f"queue_wait_mean_s={st.queue_wait_sum / jobs:.4f} "
+                f"queue_wait_max_s={st.queue_wait_max:.4f} "
+                f"probe_mean_s={st.probe_sum / jobs:.4f} "
+                f"probe_max_s={st.probe_max:.4f} "
+                f"probe_s_per_key={st.probe_sum / max(st.keys, 1):.5f} "
+                f"expired_keys={st.expired_keys} shed_keys={st.shed_keys}"
+            )
+            st.reset()
+        logger.info(
+            "Lookup stats tier %s over %.0f s: %s, unresolved=%d, queued_jobs=%d, "
+            "workers=%d",
+            self._tier_type,
+            elapsed,
+            line,
+            self._num_unresolved,
+            self._lookup_queue.qsize(),
+            self._config.workers,
+        )
+
+    @property
+    def stats(self) -> dict[str, int]:
+        return {
+            "unresolved": self._num_unresolved,
+            "inflight_keys": len(self._inflight_jobs),
+        }
+
     def _worker(self) -> None:
+        stats = self._stats
         while True:
-            pending = self._lookup_queue.get()
-            if pending is None:
+            job = self._lookup_queue.get()
+            if job is None:
                 break
-
-            # Group by req_id.
-            batches: dict[str, tuple[ReqContext, list[tuple[OffloadKey, int]]]] = {}
-            for key, req_context, generation in pending:
-                req_id = req_context.req_id
-                if req_id not in batches:
-                    batches[req_id] = (req_context, [])
-                batches[req_id][1].append((key, generation))
-
-            if not batches:
+            entries = job.entries
+            if job.cancelled:
+                with stats.lock:
+                    stats.cancelled_jobs += 1
+                self._pending_results.put((entries, [None] * len(entries)))
                 continue
-
-            for req_context, entries in batches.values():
-                keys = [key for key, _ in entries]
-                try:
-                    hits = list(self.batch_lookup(keys, req_context))
-                except Exception as exc:
-                    logger.warning(
-                        "batch_lookup failed on tier %s for %d keys: %s",
-                        self._tier_type,
-                        len(keys),
-                        exc,
-                    )
-                    hits = [False] * len(keys)
-
-                # Post each completed request group before processing the next
-                # group. The lists are not modified after they are enqueued.
-                self._pending_results.put((entries, hits))
+            keys = [key for key, _ in entries]
+            started = time.monotonic()
+            error = False
+            try:
+                hits = list(self.batch_lookup(keys, job.req_context))
+            except Exception as exc:
+                logger.warning(
+                    "batch_lookup failed on tier %s for %d keys: %s",
+                    self._tier_type,
+                    len(keys),
+                    exc,
+                )
+                hits = [False] * len(keys)
+                error = True
+            took = time.monotonic() - started
+            waited = started - job.enqueued_at
+            with stats.lock:
+                stats.jobs += 1
+                stats.keys += len(keys)
+                stats.hits += sum(1 for h in hits if h is True)
+                stats.errors += int(error)
+                stats.queue_wait_sum += waited
+                stats.queue_wait_max = max(stats.queue_wait_max, waited)
+                stats.probe_sum += took
+                stats.probe_max = max(stats.probe_max, took)
+            # Post each completed job before processing the next one. The
+            # lists are not modified after they are enqueued.
+            self._pending_results.put((entries, hits))
