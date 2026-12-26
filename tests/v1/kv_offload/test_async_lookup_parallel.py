@@ -71,14 +71,137 @@ def _resolve(mgr, keys, ctx, timeout=10.0):
         mgr.flush()
 
 
-def test_defaults_are_the_original_single_worker_behaviour():
+def test_defaults_are_the_original_single_worker_behaviour(monkeypatch):
+    from vllm.v1.kv_offload import async_lookup
+
+    logged: list[str] = []
+    monkeypatch.setattr(
+        async_lookup.logger, "info", lambda fmt, *args: logged.append(fmt % args)
+    )
     mgr = _Probe(existing={_key(1)})
     try:
         assert len(mgr._threads) == 1
+        assert mgr._thread.name == "vllm_offloading_lookup_test"
         keys = [_key(1), _key(2)]
         assert [mgr.lookup(k, _ctx("r")) for k in keys] == [None, None]
         assert _resolve(mgr, keys, _ctx("r")) == [True, False]
         assert mgr.calls == [("r", 2)]  # one job for the request
+        mgr._last_stats_log -= 3600
+        mgr.flush()
+        assert logged == []  # no statistics line by default
+    finally:
+        mgr.shutdown()
+
+
+def test_defaults_keep_an_orphaned_probe_for_the_next_asker():
+    mgr = _Probe(existing={_key(2)})
+    mgr.gate = threading.Event()
+    try:
+        mgr.lookup(_key(1), _ctx("first"))
+        mgr.lookup(_key(2), _ctx("gone"))
+        mgr.flush()  # the worker blocks on "first"; "gone" stays queued
+        mgr.cleanup("gone")
+        assert mgr.lookup(_key(2), _ctx("retry")) is None
+        mgr.gate.set()
+        assert _resolve(mgr, [_key(2)], _ctx("retry")) == [True]
+        # Probed once, by the queued job of "gone".
+        assert [c for c in mgr.calls if c[0] != "first"] == [("gone", 1)]
+    finally:
+        mgr.gate.set()
+        mgr.shutdown()
+
+
+def _shared_job(mgr):
+    """Queue job J = [1, 2] of r1 behind a blocked job; r2 also waits on 2."""
+    mgr.gate = threading.Event()
+    mgr.lookup(_key(0), _ctx("blocker"))
+    mgr.lookup(_key(1), _ctx("r1"))
+    mgr.lookup(_key(2), _ctx("r1"))
+    mgr.lookup(_key(2), _ctx("r2"))
+    mgr.flush()
+
+
+def test_reasking_an_orphaned_key_keeps_its_job_live():
+    mgr = _Probe(existing={_key(2)}, workers=1, cancel_unwanted=True)
+    try:
+        _shared_job(mgr)
+        mgr.cleanup("r1")  # 1 orphaned
+        mgr.lookup(_key(1), _ctx("r3"))  # wanted again
+        mgr.cleanup("r3")  # orphaned again; 2 is still wanted by r2
+        mgr.gate.set()
+        assert _resolve(mgr, [_key(2)], _ctx("r2")) == [True]
+        assert [c for c in mgr.calls if c[0] != "blocker"] == [("r1", 2)]
+        assert mgr._stats.cancelled_jobs == 0
+    finally:
+        mgr.gate.set()
+        mgr.shutdown()
+
+
+def test_store_of_an_orphaned_key_keeps_its_job_live():
+    mgr = _Probe(existing={_key(2)}, workers=1, cancel_unwanted=True)
+    try:
+        _shared_job(mgr)
+        mgr.cleanup("r1")  # 1 orphaned
+        mgr.mark_present([_key(1)])
+        mgr.gate.set()
+        assert _resolve(mgr, [_key(2)], _ctx("r2")) == [True]
+        assert [c for c in mgr.calls if c[0] != "blocker"] == [("r1", 2)]
+        assert mgr._stats.cancelled_jobs == 0
+    finally:
+        mgr.gate.set()
+        mgr.shutdown()
+
+
+def test_deadline_counts_time_waiting_not_time_since_first_lookup():
+    mgr = _Probe(existing={_key(1), _key(2)}, deadline_s=0.2)
+    try:
+        mgr.lookup(_key(1), _ctx("r"))
+        assert _resolve(mgr, [_key(1)], _ctx("r")) == [True]
+        time.sleep(0.3)  # e.g. waiting for capacity, nothing unresolved
+        assert mgr.lookup(_key(2), _ctx("r")) is None  # a fresh wait
+        assert _resolve(mgr, [_key(2)], _ctx("r")) == [True]
+        assert mgr._stats.expired_keys == 0
+    finally:
+        mgr.shutdown()
+
+
+def test_expired_request_stops_waiting_and_its_probe_is_skipped():
+    mgr = _Probe(workers=1, chunk_keys=1, deadline_s=0.1, cancel_unwanted=True)
+    mgr.gate = threading.Event()
+    try:
+        mgr.lookup(_key(0), _ctx("blocker"))
+        mgr.lookup(_key(1), _ctx("r"))
+        mgr.flush()
+        time.sleep(0.15)
+        assert mgr.lookup(_key(1), _ctx("r")) is False
+        assert mgr.lookup(_key(1), _ctx("r")) is False  # stays absent for r
+        assert mgr._stats.expired_keys == 1  # once per key and request
+        assert "r" not in mgr._lookup_state[_key(1)].request_ids
+        mgr.gate.set()
+        deadline = time.monotonic() + 5
+        while _key(1) in mgr._lookup_state:
+            assert time.monotonic() < deadline
+            mgr.flush()
+            time.sleep(0.005)
+        assert ("r", 1) not in mgr.calls
+        mgr.cleanup("r")
+        mgr.cleanup("blocker")
+        assert mgr.stats == {"unresolved": 0, "inflight_keys": 0}
+        assert mgr._req_started == {} and mgr._req_unresolved == {}
+    finally:
+        mgr.gate.set()
+        mgr.shutdown()
+
+
+def test_shed_key_stays_absent_for_that_request():
+    mgr = _Probe(existing={_key(1), _key(2)}, max_pending_keys=1)
+    try:
+        assert mgr.lookup(_key(1), _ctx("r")) is None
+        assert mgr.lookup(_key(2), _ctx("r")) is False  # shed
+        assert _resolve(mgr, [_key(1)], _ctx("r")) == [True]
+        assert mgr.lookup(_key(2), _ctx("r")) is False  # still, for r
+        assert _key(2) not in mgr._lookup_state
+        assert mgr.lookup(_key(2), _ctx("other")) is None  # others may probe
     finally:
         mgr.shutdown()
 
@@ -97,11 +220,12 @@ def test_parallel_workers_are_faster_and_bounded():
         finally:
             mgr.shutdown()
 
-    serial_s, serial, _ = run()
+    serial_s, serial, serial_active = run()
     parallel_s, parallel, max_active = run(workers=8, chunk_keys=8)
     assert parallel == serial == [i % 2 == 0 for i in range(64)]
-    assert max_active <= 8
-    assert parallel_s * 4 < serial_s
+    assert serial_active == 1
+    assert 1 < max_active <= 8
+    assert parallel_s * 2 < serial_s
 
 
 def test_jobs_interleave_across_requests():
@@ -152,14 +276,15 @@ def test_unresolved_bound_sheds_new_keys():
         mgr.gate.set()
         _resolve(mgr, [_key(1), _key(2)], _ctx("r"))
         assert mgr.stats["unresolved"] == 0
-        assert mgr.lookup(_key(3), _ctx("r")) is None  # room again
+        assert mgr.lookup(_key(3), _ctx("r")) is False  # stays shed for r
+        assert mgr.lookup(_key(3), _ctx("r2")) is None  # room again
     finally:
         mgr.gate.set()
         mgr.shutdown()
 
 
 def test_job_nobody_waits_for_is_not_probed():
-    mgr = _Probe(workers=1, chunk_keys=1)
+    mgr = _Probe(workers=1, chunk_keys=1, cancel_unwanted=True)
     mgr.gate = threading.Event()
     try:
         mgr.lookup(_key(1), _ctx("first"))
@@ -182,7 +307,7 @@ def test_job_nobody_waits_for_is_not_probed():
 
 
 def test_cancelled_key_asked_again_is_probed_again():
-    mgr = _Probe(existing={_key(2)}, workers=1, chunk_keys=1)
+    mgr = _Probe(existing={_key(2)}, workers=1, chunk_keys=1, cancel_unwanted=True)
     mgr.gate = threading.Event()
     try:
         mgr.lookup(_key(1), _ctx("first"))

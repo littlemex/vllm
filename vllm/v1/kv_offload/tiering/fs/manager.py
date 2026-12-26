@@ -110,7 +110,8 @@ class FileSystemTierManager(SecondaryTierManager):
         lookup_chunk_keys: int = 0,
         lookup_deadline_s: float | None = None,
         lookup_max_pending_keys: int = 0,
-        lookup_stats_log_interval_s: float = 60.0,
+        lookup_cancel_unwanted: bool = False,
+        lookup_stats_log_interval_s: float = 0.0,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -136,6 +137,8 @@ class FileSystemTierManager(SecondaryTierManager):
             before treating unresolved blocks as absent (None: no limit).
         lookup_max_pending_keys: Unresolved checks beyond this many are not
             started and read as absent (0: no limit).
+        lookup_cancel_unwanted: Skip a queued existence-check job once no
+            request asks for any of its keys.
         lookup_stats_log_interval_s: Interval of the existence-check
             statistics log line (0: never).
 
@@ -216,6 +219,7 @@ class FileSystemTierManager(SecondaryTierManager):
                 lookup_chunk_keys=lookup_chunk_keys,
                 lookup_deadline_s=lookup_deadline_s,
                 lookup_max_pending_keys=lookup_max_pending_keys,
+                lookup_cancel_unwanted=lookup_cancel_unwanted,
                 lookup_stats_log_interval_s=lookup_stats_log_interval_s,
             ),
         )
