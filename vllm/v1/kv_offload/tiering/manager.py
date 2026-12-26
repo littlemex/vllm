@@ -781,6 +781,7 @@ class TieringOffloadingManager(OffloadingManager):
             req_id = transfer_job.req_context.req_id
             if req_id in self._req_state:
                 self._promotion_failed_requests.add(req_id)
+            self._gate_abandon(req_id, job_metadata.tier_idx)
             self._maybe_update_plan_sources(
                 job_metadata, set(transfer_job.requested_keys)
             )
@@ -795,6 +796,10 @@ class TieringOffloadingManager(OffloadingManager):
                 "reported unknown successful keys"
             )
         failed_keys = set(transfer_job.keys) - set(successful_keys)
+        if failed_keys:
+            self._gate_abandon(
+                transfer_job.req_context.req_id, job_metadata.tier_idx
+            )
 
         # Keys the promotion skipped because they were already in the
         # primary and were not fetched from the tier for this request; drop
@@ -895,16 +900,17 @@ class TieringOffloadingManager(OffloadingManager):
         completed_job: JobResult,
     ) -> None:
         assert self._load_gate is not None
-        if not transfer_job.is_materialized():
-            return  # cancelled before it read anything
         finished_at = completed_job.finished_at
         if finished_at is None:
             finished_at = time.monotonic()
         self._load_gate.on_load_finished(
             tier_idx,
+            transfer_job.req_context.req_id,
             len(transfer_job.keys),
             finished_at - transfer_job.submit_time,
             completed_job.success,
+            # Cancelled before it read anything: not counted as a job.
+            materialized=transfer_job.is_materialized(),
         )
 
     def _complete_deferred_releases(self, tier_idx: int) -> None:
@@ -1114,6 +1120,7 @@ class TieringOffloadingManager(OffloadingManager):
         state = self._get_req_state(req_context)
         if not keys:
             self._release_plan(req_id)
+            self._gate_plan_dropped(req_id)
             return None
         # Deduplicate once, retaining each key's position for promotion.
         position_of = key_positions(keys, positions)
@@ -1137,12 +1144,14 @@ class TieringOffloadingManager(OffloadingManager):
                     to_promote.append((source_tier, key))
             else:
                 self._release_plan(req_id)
+                self._gate_plan_dropped(req_id)
                 return None
 
         if to_promote and not self._admit_promotions(
             state, [key for _, key in to_promote], residents=wanted
         ):
             self._release_plan(req_id)
+            self._gate_plan_dropped(req_id)
             return None
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, position_of[key], req_context)
@@ -1152,6 +1161,9 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
         if not to_promote:
             self._pin_readable(state, wanted)
+        if self._load_gate is not None:
+            self._gate_on_plan(req_id, to_promote, position_of)
+            self._gate_check_ready(state)
         return CommittedHits(
             {key: state.plan_sources[key] for key in wanted},
             readable=len(state.commit_pins) == len(wanted),
@@ -1414,6 +1426,56 @@ class TieringOffloadingManager(OffloadingManager):
         """Pin newly readable chunks for every plan that committed them."""
         for state, plan_keys in self._plans_containing(keys):
             self._pin_readable(state, plan_keys)
+            if self._load_gate is not None:
+                self._gate_check_ready(state)
+
+    def _gate_on_plan(
+        self,
+        req_id: str,
+        to_promote: Sequence[tuple[int, OffloadKey]],
+        position_of: Mapping[OffloadKey, int],
+    ) -> None:
+        """Tell the gate which tiers the plan promotes from, with the tokens
+        a skip would recompute: from the first promoted chunk of the tier
+        (where a skip cuts the prefix) to the end of the plan."""
+        assert self._load_gate is not None
+        if not to_promote:
+            return
+        end = max(position_of.values())
+        first: dict[int, int] = {}
+        for tier_idx, key in to_promote:
+            pos = position_of[key]
+            if pos < first.get(tier_idx, pos + 1):
+                first[tier_idx] = pos
+        per_chunk = self._load_gate.tokens_per_chunk
+        for tier_idx, pos in first.items():
+            self._load_gate.on_plan(tier_idx, req_id, end - pos + per_chunk)
+
+    def _gate_check_ready(self, state: RequestState) -> None:
+        """End the request's waits on tiers whose promoted chunks are all
+        readable (pinned for its plan)."""
+        assert self._load_gate is not None
+        if not state.plan_sources:
+            return  # no plan to tell readiness by
+        req_id = state.req_context.req_id
+        for tier_idx in self._load_gate.waiting_tiers(req_id):
+            source = self.secondary_tiers[tier_idx].cache_hit_source
+            if all(
+                key in state.commit_pins
+                for key, key_source in state.plan_sources.items()
+                if key_source == source
+            ):
+                self._load_gate.on_ready(tier_idx, req_id)
+
+    def _gate_plan_dropped(self, req_id: str) -> None:
+        if self._load_gate is not None:
+            self._load_gate.on_plan_dropped(req_id)
+
+    def _gate_abandon(self, req_id: str, tier_idx: int) -> None:
+        """A promotion from the tier failed: the request will not get those
+        chunks from it."""
+        if self._load_gate is not None:
+            self._load_gate.on_abandoned(tier_idx, req_id)
 
     def _find_secondary_copy(
         self,
@@ -1517,9 +1579,24 @@ class TieringOffloadingManager(OffloadingManager):
                 alloc_fn=alloc_fn,
             )
             self._register_job(job_metadata, tier_idx)
+            if self._load_gate is not None:
+                # Before submitting, so a completion can never precede it.
+                self._load_gate.on_load_submitted(
+                    tier_idx, entry.req_context.req_id, len(entry.keys)
+                )
             try:
                 tier.submit_load(job_metadata)
             except Exception:
+                if self._load_gate is not None:
+                    self._load_gate.on_load_finished(
+                        tier_idx,
+                        entry.req_context.req_id,
+                        len(entry.keys),
+                        0.0,
+                        False,
+                        materialized=False,
+                    )
+                    self._gate_abandon(entry.req_context.req_id, tier_idx)
                 popped = self._pop_job(job_id)
                 if job_metadata.is_materialized():
                     # Raised after materialize(): fail the primary write so
