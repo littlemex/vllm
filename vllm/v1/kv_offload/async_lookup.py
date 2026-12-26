@@ -40,11 +40,12 @@ threads probe them. Results are still applied only on the scheduler thread.
 A request whose keys stay unresolved past `deadline_s` sees them as absent
 (the key stays pending for other requests). With `max_pending_keys`, keys
 beyond that many unresolved ones are not probed and read as absent. The
-defaults (one worker, one job per request, no deadline, no bound) are the
-original behaviour. In-flight lookups with no remaining request references
-are retained until drained or reset, allowing new requests to share
-the same probe; a successful store drops such an orphan instead (see
-mark_present()).
+defaults (one worker, one job per request, no deadline, no bound, no
+cancellation, no statistics log) are the original behaviour. In-flight
+lookups with no remaining request references are retained until drained or
+reset, allowing new requests to share the same probe; a successful store
+drops such an orphan instead (see mark_present()). With `cancel_unwanted`, a
+queued job none of whose keys is still asked for is skipped instead.
 """
 
 import itertools
@@ -95,8 +96,10 @@ class LookupConfig:
     deadline_s: float | None = None
     # Unresolved keys beyond this many are not probed (0: no bound).
     max_pending_keys: int = 0
+    # Skip a queued job once none of its keys is asked for any more.
+    cancel_unwanted: bool = False
     # Log the probe statistics at most this often (0: never).
-    stats_log_interval_s: float = 60.0
+    stats_log_interval_s: float = 0.0
 
     def __post_init__(self) -> None:
         if self.workers < 1:
@@ -115,7 +118,8 @@ class LookupConfig:
         lookup_chunk_keys: int = 0,
         lookup_deadline_s: float | None = None,
         lookup_max_pending_keys: int = 0,
-        lookup_stats_log_interval_s: float = 60.0,
+        lookup_cancel_unwanted: bool = False,
+        lookup_stats_log_interval_s: float = 0.0,
     ) -> "LookupConfig":
         """From a tier's `lookup_*` settings."""
         return cls(
@@ -123,6 +127,7 @@ class LookupConfig:
             chunk_keys=lookup_chunk_keys,
             deadline_s=lookup_deadline_s,
             max_pending_keys=lookup_max_pending_keys,
+            cancel_unwanted=lookup_cancel_unwanted,
             stats_log_interval_s=lookup_stats_log_interval_s,
         )
 
@@ -184,8 +189,15 @@ class AsyncLookupManager(ABC):
     ) -> None:
         self._tier_type = tier_type
         self._config = config or LookupConfig()
-        # req_id -> time of its first lookup, for the deadline.
+        # Deadline bookkeeping (only with deadline_s): req_id -> number of
+        # unresolved keys it references, and the time that number last
+        # rose from 0, i.e. since when the request has been waiting.
+        self._track_wait = self._config.deadline_s is not None
+        self._req_unresolved: dict[str, int] = {}
         self._req_started: dict[str, float] = {}
+        # req_id -> keys it was told are absent without a verdict (deadline
+        # passed, or shed by the bound); they stay absent for that request.
+        self._req_absent: dict[str, set[OffloadKey]] = {}
         # In-flight key -> its job, to cancel a job nobody waits for.
         self._inflight_jobs: dict[OffloadKey, _ProbeJob] = {}
         # Keys not resolved yet (pending or in flight).
@@ -217,13 +229,18 @@ class AsyncLookupManager(ABC):
         ] = queue.SimpleQueue()
         self._need_to_drain: bool = False
 
+        workers = self._config.workers
         self._threads = [
             threading.Thread(
                 target=self._worker,
-                name=f"vllm_offloading_lookup_{tier_type}_{i}",
+                name=(
+                    f"vllm_offloading_lookup_{tier_type}"
+                    if workers == 1
+                    else f"vllm_offloading_lookup_{tier_type}_{i}"
+                ),
                 daemon=True,
             )
-            for i in range(self._config.workers)
+            for i in range(workers)
         ]
         for thread in self._threads:
             thread.start()
@@ -260,13 +277,30 @@ class AsyncLookupManager(ABC):
             self.drain_results()
             self._need_to_drain = False
         req_id = req_context.req_id
-        cfg = self._config
-        if cfg.deadline_s is not None:
-            started = self._req_started.setdefault(req_id, time.monotonic())
         state = self._lookup_state.get(key)
+        absent = self._req_absent.get(req_id)
+        if absent is not None and key in absent:
+            # Already told absent without a verdict: a verdict found since
+            # then is used, otherwise it stays absent for this request.
+            if state is not None and state.result is not None:
+                return state.result
+            return False
+        if self._waited_too_long(req_id):
+            if state is not None and state.result is not None:
+                return self._attach(key, state, req_id, req_context)
+            if state is not None and req_id in state.request_ids:
+                # Stop waiting on it: the key stays pending for others.
+                self._req_keys[req_id].discard(key)
+                self._release(key, state, req_id)
+            self._req_absent.setdefault(req_id, set()).add(key)
+            with self._stats.lock:
+                self._stats.expired_keys += 1
+            return False
         if state is None:
+            cfg = self._config
             if cfg.max_pending_keys and self._num_unresolved >= cfg.max_pending_keys:
                 # Too much unresolved already: do not queue more probing.
+                self._req_absent.setdefault(req_id, set()).add(key)
                 with self._stats.lock:
                     self._stats.shed_keys += 1
                 return False
@@ -275,19 +309,28 @@ class AsyncLookupManager(ABC):
             self._lookup_state[key] = state
             self._lookup_batch.append((key, req_context, state.generation))
             self._num_unresolved += 1
-        state.request_ids.add(req_id)
+        return self._attach(key, state, req_id, req_context)
+
+    def _attach(
+        self,
+        key: OffloadKey,
+        state: LookupState,
+        req_id: str,
+        req_context: ReqContext,
+    ) -> bool | None:
+        """Make `req_id` a waiter of `key` and return the current verdict."""
+        if req_id not in state.request_ids:
+            if not state.request_ids and state.phase is LookupPhase.IN_FLIGHT:
+                # An orphaned probe is wanted again: count it live again.
+                job = self._inflight_jobs.get(key)
+                if job is not None:
+                    job.live += 1
+                    job.cancelled = False
+            state.request_ids.add(req_id)
+            self._req_keys.setdefault(req_id, set()).add(key)
+            if state.result is None:
+                self._wait_started(req_id)
         state.req_context = req_context
-        self._req_keys.setdefault(req_id, set()).add(key)
-        if (
-            state.result is None
-            and cfg.deadline_s is not None
-            and time.monotonic() - started > cfg.deadline_s
-        ):
-            # This request waited long enough: absent for it, still pending
-            # for others.
-            with self._stats.lock:
-                self._stats.expired_keys += 1
-            return False
         return state.result
 
     def flush(self) -> None:
@@ -383,6 +426,8 @@ class AsyncLookupManager(ABC):
                 )
                 state.result = result
                 state.phase = LookupPhase.RESOLVED
+                for req_id in state.request_ids:
+                    self._wait_done(req_id)
 
     def mark_miss(self, keys: Collection[OffloadKey]) -> None:
         """Force the cached verdict for `keys` to False after a failed load, so
@@ -419,7 +464,8 @@ class AsyncLookupManager(ABC):
                 del self._lookup_state[key]
                 if unresolved:
                     self._num_unresolved -= 1
-                self._forget_inflight(key)
+                # cleanup() already took this key off its job's live count.
+                self._inflight_jobs.pop(key, None)
                 continue
             # Generations are opaque identity tokens compared for equality
             # only, so bumping one key cannot affect another key's results.
@@ -429,6 +475,8 @@ class AsyncLookupManager(ABC):
             state.phase = LookupPhase.RESOLVED
             if unresolved:
                 self._num_unresolved -= 1
+                for req_id in state.request_ids:
+                    self._wait_done(req_id)
             self._forget_inflight(key)
 
     def cleanup(self, req_id: str) -> None:
@@ -437,23 +485,11 @@ class AsyncLookupManager(ABC):
         Called from the tier's on_request_finished(). Uses the reverse
         index to visit only keys associated with this request.
         """
-        self._req_started.pop(req_id, None)
         for key in self._req_keys.pop(req_id, ()):
-            state = self._lookup_state[key]
-            state.request_ids.discard(req_id)
-            if state.request_ids:
-                continue
-            if state.phase is LookupPhase.IN_FLIGHT:
-                job = self._inflight_jobs.get(key)
-                if job is not None:
-                    job.live -= 1
-                    if job.live <= 0:
-                        # Nobody waits for any key of the job: skip probing.
-                        job.cancelled = True
-                continue
-            if state.phase is LookupPhase.PENDING:
-                self._num_unresolved -= 1
-            del self._lookup_state[key]
+            self._release(key, self._lookup_state[key], req_id)
+        self._req_unresolved.pop(req_id, None)
+        self._req_started.pop(req_id, None)
+        self._req_absent.pop(req_id, None)
 
     def reset(self) -> None:
         """Discard cached and outstanding probes without waiting for the worker."""
@@ -461,9 +497,12 @@ class AsyncLookupManager(ABC):
         self._lookup_state.clear()
         self._req_keys.clear()
         self._lookup_batch.clear()
+        self._req_unresolved.clear()
         self._req_started.clear()
-        for job in self._inflight_jobs.values():
-            job.cancelled = True
+        self._req_absent.clear()
+        if self._config.cancel_unwanted:
+            for job in self._inflight_jobs.values():
+                job.cancelled = True
         self._inflight_jobs.clear()
         self._num_unresolved = 0
 
@@ -479,12 +518,59 @@ class AsyncLookupManager(ABC):
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _release(self, key: OffloadKey, state: LookupState, req_id: str) -> None:
+        """Drop `req_id` as a waiter of `key` (the caller updates _req_keys)."""
+        state.request_ids.discard(req_id)
+        if state.result is None:
+            self._wait_done(req_id)
+        if state.request_ids:
+            return
+        if state.phase is LookupPhase.IN_FLIGHT:
+            # Kept so a new asker shares the probe; its job may be skipped.
+            self._job_key_unwanted(self._inflight_jobs.get(key))
+            return
+        if state.phase is LookupPhase.PENDING:
+            self._num_unresolved -= 1
+        del self._lookup_state[key]
+
     def _forget_inflight(self, key: OffloadKey) -> None:
-        job = self._inflight_jobs.pop(key, None)
-        if job is not None:
-            job.live -= 1
-            if job.live <= 0:
-                job.cancelled = True
+        """A waited-for in-flight key got its verdict another way."""
+        self._job_key_unwanted(self._inflight_jobs.pop(key, None))
+
+    def _job_key_unwanted(self, job: _ProbeJob | None) -> None:
+        if job is None:
+            return
+        job.live -= 1
+        if job.live <= 0 and self._config.cancel_unwanted:
+            # Nobody waits for any key of the job: skip probing.
+            job.cancelled = True
+
+    def _wait_started(self, req_id: str) -> None:
+        if not self._track_wait:
+            return
+        n = self._req_unresolved.get(req_id, 0)
+        if n == 0:
+            self._req_started[req_id] = time.monotonic()
+        self._req_unresolved[req_id] = n + 1
+
+    def _wait_done(self, req_id: str) -> None:
+        if not self._track_wait:
+            return
+        n = self._req_unresolved.get(req_id, 0) - 1
+        if n > 0:
+            self._req_unresolved[req_id] = n
+        else:
+            self._req_unresolved.pop(req_id, None)
+            self._req_started.pop(req_id, None)
+
+    def _waited_too_long(self, req_id: str) -> bool:
+        started = self._req_started.get(req_id)
+        deadline_s = self._config.deadline_s
+        return (
+            started is not None
+            and deadline_s is not None
+            and time.monotonic() - started > deadline_s
+        )
 
     def _maybe_log_stats(self, now: float) -> None:
         interval = self._config.stats_log_interval_s
@@ -494,7 +580,7 @@ class AsyncLookupManager(ABC):
         self._last_stats_log = now
         st = self._stats
         with st.lock:
-            if not (st.jobs or st.expired_keys or st.shed_keys):
+            if not (st.jobs or st.cancelled_jobs or st.expired_keys or st.shed_keys):
                 return
             jobs = max(st.jobs, 1)
             line = (
