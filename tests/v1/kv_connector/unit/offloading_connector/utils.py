@@ -263,6 +263,7 @@ class MockOffloadingSpec(OffloadingSpec):
             MockLoadStoreSpec(keys)
         )
         self.manager.lookup.return_value = LookupResult.MISS
+        self.manager.prefix_lookup_window.return_value = None
         self.manager.commit_hits.return_value = CommittedHits({}, readable=True)
         self.manager.prepare_store.return_value.keys_to_retry = []
         self.manager.on_schedule_end.return_value = False

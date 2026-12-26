@@ -442,11 +442,15 @@ class OffloadingManager(ABC):
 
         A scan that matches keys in order and stops at the first miss calls
         this when lookup() first returns RETRY for one of its keys, with the
-        number of keys found before it. The scan then looks up at most this
-        many keys, starting at the unresolved one, and leaves the rest to a
-        later scan: keys past a miss are never used, so probing them early
-        is wasted work for a tier whose lookups are slow. The scan's result
-        does not change, only when the later keys are asked for.
+        number of keys before it that lookup() found in any tier (they may
+        be primary-tier hits; keys already computed are not counted). The
+        scan then looks up at most this many keys, starting at the
+        unresolved one, and leaves the rest to a later scan: keys past a
+        miss are never used, so probing them early is wasted work for a
+        tier whose lookups are slow. The converged result does not change,
+        but a long present prefix takes one scan per window to confirm.
+        The scheduler does not apply a window for models with
+        sliding-window or state groups.
 
         Returns a positive count, or None (default) to look up every key.
         """

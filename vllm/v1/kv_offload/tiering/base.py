@@ -286,8 +286,11 @@ def growing_prefix_window(
     """A prefix lookup window that starts at `initial` keys and grows with
     the keys found so far, up to `maximum`; None when `initial` is 0 (off).
 
-    Growing with the found keys keeps a fully present prefix within a few
-    scans while an absent one costs at most `initial` probes.
+    The window triples the confirmed prefix per scan until it reaches
+    `maximum`, then advances by `maximum` keys per scan, so `maximum`
+    should cover the longest prefixes expected within a few scans. A
+    prefix absent right after its found keys costs at most one window of
+    probes.
     """
     if initial <= 0:
         return None
@@ -416,7 +419,8 @@ class SecondaryTierManager(ABC):
         self, num_present: int, req_context: ReqContext
     ) -> int | None:
         """See OffloadingManager.prefix_lookup_window(). The tiering manager
-        uses the smallest window of the tiers a request may read."""
+        uses the smallest window of the tiers a request may read, whichever
+        tier returned RETRY."""
         return None
 
     @abstractmethod

@@ -5982,6 +5982,7 @@ def _make_scheduler_with_lookup(
         return lookup_results.get(int(block_hash.decode()), default)
 
     _as_mock(manager.lookup).side_effect = lookup
+    _as_mock(manager.prefix_lookup_window).return_value = None
 
     scheduler = object.__new__(OffloadingConnectorScheduler)
     scheduler.manager = manager

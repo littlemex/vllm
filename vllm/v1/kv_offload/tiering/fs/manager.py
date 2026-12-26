@@ -114,7 +114,7 @@ class FileSystemTierManager(SecondaryTierManager):
         lookup_cancel_unwanted: bool = False,
         lookup_stats_log_interval_s: float = 0.0,
         prefix_window_initial: int = 0,
-        prefix_window_max: int = 256,
+        prefix_window_max: int = 1024,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -144,10 +144,11 @@ class FileSystemTierManager(SecondaryTierManager):
             request asks for any of its keys.
         lookup_stats_log_interval_s: Interval of the existence-check
             statistics log line (0: never).
-        prefix_window_initial: Keys a prefix scan may look up past its first
+        prefix_window_initial: Keys a prefix scan may look up from its first
             unresolved one (0, default: no limit). The window grows with the
-            keys found, so a present prefix is still found in a few scans.
-        prefix_window_max: Largest such window.
+            keys found before it (see growing_prefix_window()).
+        prefix_window_max: Largest such window; past it a present prefix is
+            confirmed this many keys per scan.
 
         """
         super().__init__(

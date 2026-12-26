@@ -563,7 +563,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         window = self.manager.prefix_lookup_window(
                             local_idx, req_context
                         )
-                        if window is not None:
+                        if window is not None and self._sliding_window_groups:
+                            # The sparse groups' scan and the shared-prefix
+                            # junction rely on this scan converging in the
+                            # same round as theirs; keep asking every key.
+                            logger.info_once(
+                                "Prefix lookup window not applied: the model "
+                                "has sliding-window or state KV cache groups."
+                            )
+                        elif window is not None:
                             stop_idx = local_idx + max(1, window)
                     in_readable_prefix = False
                     defer_lookup = True

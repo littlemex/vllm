@@ -39,6 +39,8 @@ class _AsyncManager:
         self.asked: set = set()
         self.resolved: set = set()
         self.scan_asks: list[list] = []
+        # The keys resolved when each scan started.
+        self.resolved_at_scan: list[set] = []
         self.window_calls: list[int] = []
 
     def lookup(self, key, req_context, *, record_sync=True):
@@ -57,9 +59,12 @@ class _AsyncManager:
         self.asked = set()
 
 
-def _scan(manager, keys):
+def _scan(manager, keys, sliding_window_groups=()):
     manager.scan_asks.append([])
-    scheduler = SimpleNamespace(manager=manager)
+    manager.resolved_at_scan.append(set(manager.resolved))
+    scheduler = SimpleNamespace(
+        manager=manager, _sliding_window_groups=sliding_window_groups
+    )
     return OffloadingConnectorScheduler._maximal_prefix_lookup(
         scheduler,
         keys,
@@ -148,6 +153,7 @@ def test_converged_result_matches_no_window(seed):
         lambda n: growing_prefix_window(n, 16, 256),
         lambda n: growing_prefix_window(n, 2, 8),
     ]
+    checked = {"cut": 0}
     for _ in range(25):
         n = rng.randint(0, 80)
         shape = rng.random()
@@ -164,15 +170,37 @@ def test_converged_result_matches_no_window(seed):
             manager = _AsyncManager(keys, present, window=window)
             result, _ = _converge(manager, keys)
             assert result == expected
-            for scan in manager.scan_asks:
-                # No key at or past first unresolved + window is asked.
+            for scan, resolved in zip(manager.scan_asks, manager.resolved_at_scan):
                 first = next(
-                    (i for i, k in enumerate(scan) if k not in manager.resolved),
-                    None,
+                    (i for i, k in enumerate(scan) if k not in resolved), None
                 )
-                if window is not None and first is not None:
-                    limit = first + max(1, window(first) or 1)
-                    assert len(scan) <= limit
+                if first is None:
+                    continue  # the converged scan
+                if window is None:
+                    assert scan == keys[: len(scan)]  # every key up to a miss
+                else:
+                    # No key at or past first unresolved + window is asked.
+                    checked["cut"] += 1
+                    assert len(scan) <= first + max(1, window(first))
+    assert checked["cut"] > 0
+
+
+def test_no_cut_for_models_with_sliding_window_groups():
+    keys = _keys(40)
+    manager = _AsyncManager(keys, [True] * 40, window=lambda n: 2)
+    assert _scan(manager, keys, sliding_window_groups=(1,)) is None
+    assert manager.scan_asks[0] == keys
+
+
+def test_long_prefix_rounds_are_bounded_by_the_maximum_window():
+    keys = _keys(8192)
+    manager = _AsyncManager(
+        keys, [True] * 8192, window=lambda n: growing_prefix_window(n, 16, 1024)
+    )
+    result, rounds = _converge(manager, keys)
+    assert result == 8192
+    # 16, 64, 256, 1024 found after 4 rounds, then 1024 more per round.
+    assert rounds <= 4 + 8192 // 1024 + 1
 
 
 def test_sliding_window_scan_does_not_use_the_window():
