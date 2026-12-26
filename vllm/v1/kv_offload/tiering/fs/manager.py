@@ -144,9 +144,9 @@ class FileSystemTierManager(SecondaryTierManager):
             request asks for any of its keys.
         lookup_stats_log_interval_s: Interval of the existence-check
             statistics log line (0: never).
-        prefix_window_initial: Keys a prefix scan may look up from its first
+        prefix_window_initial: Keys a lookup scan may ask from its first
             unresolved one (0, default: no limit). The window grows with the
-            keys found before it (see growing_prefix_window()).
+            keys resolved before it (see growing_prefix_window()).
         prefix_window_max: Largest such window; past it a present prefix is
             confirmed this many keys per scan.
 
@@ -244,10 +244,10 @@ class FileSystemTierManager(SecondaryTierManager):
 
     @override
     def prefix_lookup_window(
-        self, num_present: int, req_context: ReqContext
+        self, num_resolved: int, req_context: ReqContext
     ) -> int | None:
         return growing_prefix_window(
-            num_present, self._prefix_window_initial, self._prefix_window_max
+            num_resolved, self._prefix_window_initial, self._prefix_window_max
         )
 
     @override

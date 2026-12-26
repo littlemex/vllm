@@ -942,7 +942,7 @@ class TieringOffloadingManager(OffloadingManager):
 
     @override
     def prefix_lookup_window(
-        self, num_present: int, req_context: ReqContext
+        self, num_resolved: int, req_context: ReqContext
     ) -> int | None:
         window: int | None = None
         for tier in self.secondary_tiers:
@@ -950,7 +950,7 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
-            tier_window = tier.prefix_lookup_window(num_present, req_context)
+            tier_window = tier.prefix_lookup_window(num_resolved, req_context)
             if tier_window is not None and (window is None or tier_window < window):
                 window = tier_window
         return window

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The prefix lookup window: a prefix scan stops asking past its first
-unresolved key plus the window the manager allows."""
+"""The lookup window: a scan stops asking past its first unresolved key
+plus the window the manager allows."""
 
 import random
 from types import SimpleNamespace
@@ -50,21 +50,19 @@ class _AsyncManager:
         self.asked.add(key)
         return LookupResult.RETRY
 
-    def prefix_lookup_window(self, num_present, req_context):
-        self.window_calls.append(num_present)
-        return None if self.window is None else self.window(num_present)
+    def prefix_lookup_window(self, num_resolved, req_context):
+        self.window_calls.append(num_resolved)
+        return None if self.window is None else self.window(num_resolved)
 
     def step(self):
         self.resolved |= self.asked
         self.asked = set()
 
 
-def _scan(manager, keys, sliding_window_groups=()):
+def _scan(manager, keys):
     manager.scan_asks.append([])
     manager.resolved_at_scan.append(set(manager.resolved))
-    scheduler = SimpleNamespace(
-        manager=manager, _sliding_window_groups=sliding_window_groups
-    )
+    scheduler = SimpleNamespace(manager=manager)
     return OffloadingConnectorScheduler._maximal_prefix_lookup(
         scheduler,
         keys,
@@ -185,13 +183,6 @@ def test_converged_result_matches_no_window(seed):
     assert checked["cut"] > 0
 
 
-def test_no_cut_for_models_with_sliding_window_groups():
-    keys = _keys(40)
-    manager = _AsyncManager(keys, [True] * 40, window=lambda n: 2)
-    assert _scan(manager, keys, sliding_window_groups=(1,)) is None
-    assert manager.scan_asks[0] == keys
-
-
 def test_long_prefix_rounds_are_bounded_by_the_maximum_window():
     keys = _keys(8192)
     manager = _AsyncManager(
@@ -203,20 +194,70 @@ def test_long_prefix_rounds_are_bounded_by_the_maximum_window():
     assert rounds <= 4 + 8192 // 1024 + 1
 
 
-def test_sliding_window_scan_does_not_use_the_window():
-    keys = _keys(12)
-    manager = _AsyncManager(keys, [True] * 12, window=lambda n: 1)
+def _sliding_scan(manager, keys, window_size, initial_window_size=None):
     manager.scan_asks.append([])
-    result = OffloadingConnectorScheduler._sliding_window_lookup(
+    manager.resolved_at_scan.append(set(manager.resolved))
+    return OffloadingConnectorScheduler._sliding_window_lookup(
         SimpleNamespace(manager=manager),
         keys,
-        2,
+        window_size,
         ReqContext(req_id="r"),
+        initial_window_size,
         probe=_LookupProbe(scheduling=False),
     )
-    assert result is None
-    assert manager.window_calls == []
+
+
+def _sliding_converge(manager, keys, window_size, initial_window_size=None):
+    for rounds in range(1, 10_000):
+        result = _sliding_scan(manager, keys, window_size, initial_window_size)
+        if result is not None:
+            return result, rounds
+        manager.step()
+    raise AssertionError("scan did not converge")
+
+
+def test_sliding_window_scan_without_a_window_asks_every_key():
+    keys = _keys(12)
+    manager = _AsyncManager(keys, [True] * 12, window=None)
+    assert _sliding_scan(manager, keys, 2) is None
+    assert manager.window_calls == [0]  # asked, and it returned None
     assert manager.scan_asks[0] == list(reversed(keys))
+
+
+def test_sliding_window_scan_stops_at_the_window():
+    keys = _keys(12)
+    manager = _AsyncManager(keys, [True] * 12, window=lambda n: 3)
+    manager.resolved = set(keys[-2:])
+    assert _sliding_scan(manager, keys, 4) is None
+    # Two resolved keys from the end, then 3 from the unresolved one on.
+    assert manager.window_calls == [2]
+    assert manager.scan_asks[0] == list(reversed(keys))[:5]
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_sliding_window_scan_converges_like_no_window(seed):
+    rng = random.Random(seed)
+    windows = [
+        lambda n: 1,
+        lambda n: 3,
+        lambda n: growing_prefix_window(n, 2, 8),
+        lambda n: growing_prefix_window(n, 16, 256),
+    ]
+    for _ in range(25):
+        n = rng.randint(0, 60)
+        density = rng.choice([0.0, 0.5, 0.9, 1.0])
+        present = [rng.random() < density for _ in range(n)]
+        keys = _keys(n)
+        size = rng.randint(1, 6)
+        initial = rng.choice([None, size, size + 1])
+        expected, _ = _sliding_converge(
+            _AsyncManager(keys, present), keys, size, initial
+        )
+        for window in windows:
+            result, _ = _sliding_converge(
+                _AsyncManager(keys, present, window=window), keys, size, initial
+            )
+            assert result == expected
 
 
 def _tier(window, *, readable=True, locality=None):

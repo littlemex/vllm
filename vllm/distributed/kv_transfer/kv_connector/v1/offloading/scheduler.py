@@ -117,6 +117,18 @@ class _LookupProbe:
     # Readable tokens of the full-attention prefix. The tail search may extend
     # past it, but the shared-prefix junction may not.
     readable_full_attention_boundary: int | None = None
+    # A scan of this walk got a lookup window from the manager (see
+    # OffloadingManager.prefix_lookup_window()). The sparse groups then wait
+    # for the full-attention prefix to converge before they scan.
+    lookup_window_active: bool = False
+
+
+def _note_lookup_window(probe: _LookupProbe) -> None:
+    probe.lookup_window_active = True
+    logger.info_once(
+        "Lookup window in use: a lookup scan stops asking a window of keys "
+        "past its first unresolved one."
+    )
 
 
 def _manager_lookup(
@@ -563,15 +575,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         window = self.manager.prefix_lookup_window(
                             local_idx, req_context
                         )
-                        if window is not None and self._sliding_window_groups:
-                            # The sparse groups' scan and the shared-prefix
-                            # junction rely on this scan converging in the
-                            # same round as theirs; keep asking every key.
-                            logger.info_once(
-                                "Prefix lookup window not applied: the model "
-                                "has sliding-window or state KV cache groups."
-                            )
-                        elif window is not None:
+                        if window is not None:
+                            _note_lookup_window(probe)
                             stop_idx = local_idx + max(1, window)
                     in_readable_prefix = False
                     defer_lookup = True
@@ -596,7 +601,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
         defer_lookup = False
         consecutive_hits = 0
         required_window = initial_window_size or sliding_window_size
+        # Set at the first unresolved key: keys at or before it are not looked
+        # up in this scan, which defers anyway (see
+        # OffloadingManager.prefix_lookup_window()).
+        stop_idx: int | None = None
         for idx in range(len(keys) - 1, -1, -1):
+            if stop_idx is not None and idx <= stop_idx:
+                break
             match _manager_lookup(self, keys[idx], req_context, probe=probe):
                 case LookupResult.HIT:
                     probe.readable_keys.add(keys[idx])
@@ -610,7 +621,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 case LookupResult.RETRY:
                     # Lookup has not converged — does not count as hit.
                     # Don't break: keep scanning to let manager kick off
-                    # async lookups.
+                    # async lookups, within the window the manager allows.
+                    if not defer_lookup:
+                        # The keys after this one are resolved.
+                        window = self.manager.prefix_lookup_window(
+                            len(keys) - 1 - idx, req_context
+                        )
+                        if window is not None:
+                            _note_lookup_window(probe)
+                            stop_idx = idx - max(1, window)
                     defer_lookup = True
                     consecutive_hits = 0
                     required_window = sliding_window_size
@@ -758,6 +777,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
                             readable_tokens = min(previous, readable_tokens)
                         probe.readable_full_attention_boundary = readable_tokens
                 else:
+                    if full_attention_deferred and probe.lookup_window_active:
+                        # A windowed full-attention scan converges over more
+                        # rounds than an unwindowed one. Scanning the sparse
+                        # groups meanwhile would ask their keys against a
+                        # boundary that is still moving and could settle on a
+                        # result (and junction) the converged prefix does not
+                        # give. Wait for the prefix instead.
+                        return None, full_attention_hit_boundary
                     required_window = sliding_window_size_in_chunks
                     candidate_end = min(
                         max_hit_size_tokens,

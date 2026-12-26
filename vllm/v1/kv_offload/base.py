@@ -436,21 +436,30 @@ class OffloadingManager(ABC):
         pass
 
     def prefix_lookup_window(
-        self, num_present: int, req_context: ReqContext
+        self, num_resolved: int, req_context: ReqContext
     ) -> int | None:
-        """How many keys a prefix scan may look up once one is unresolved.
+        """How many more keys a scan may look up once one is unresolved.
 
-        A scan that matches keys in order and stops at the first miss calls
-        this when lookup() first returns RETRY for one of its keys, with the
-        number of keys before it that lookup() found in any tier (they may
-        be primary-tier hits; keys already computed are not counted). The
-        scan then looks up at most this many keys, starting at the
-        unresolved one, and leaves the rest to a later scan: keys past a
-        miss are never used, so probing them early is wasted work for a
-        tier whose lookups are slow. The converged result does not change,
-        but a long present prefix takes one scan per window to confirm.
-        The scheduler does not apply a window for models with
-        sliding-window or state groups.
+        A prefix scan matches keys in order and stops at the first miss; a
+        sliding-window or state scan walks back from the end until it finds
+        enough consecutive hits. Either calls this when lookup() first
+        returns RETRY for one of its keys, with the number of keys the scan
+        resolved before it: for a prefix scan, keys lookup() found in any
+        tier (they may be primary-tier hits; keys already computed are not
+        counted); for a backward scan, hits and misses alike. The scan then
+        looks up at most this many keys, starting at the unresolved one, and
+        leaves the rest to a later scan. A scan with an unresolved key defers
+        anyway, so probing far past it is wasted work for a tier whose
+        lookups are slow, and a prefix scan never uses keys past a miss.
+
+        While a window is in use, the sliding-window and state groups wait
+        for the full-attention prefix to converge before they scan. If every
+        key the scans ask eventually resolves and stays resolved, the
+        lookup then converges to the hit and shared-prefix junction that a
+        manager answering every key at once gives, but a long prefix takes
+        one scan per window to confirm, and a full-attention key that never
+        resolves holds the request even where a sparse group alone would
+        have bounded the hit.
 
         Returns a positive count, or None (default) to look up every key.
         """
