@@ -280,6 +280,20 @@ class ParentManager(ABC):
         """
 
 
+def growing_prefix_window(
+    num_present: int, initial: int, maximum: int
+) -> int | None:
+    """A prefix lookup window that starts at `initial` keys and grows with
+    the keys found so far, up to `maximum`; None when `initial` is 0 (off).
+
+    Growing with the found keys keeps a fully present prefix within a few
+    scans while an absent one costs at most `initial` probes.
+    """
+    if initial <= 0:
+        return None
+    return min(maximum, max(initial, 3 * num_present))
+
+
 class SecondaryTierManager(ABC):
     """Abstract interface for managing a single non-primary offloading tier.
 
@@ -397,6 +411,13 @@ class SecondaryTierManager(ABC):
 
         """
         pass
+
+    def prefix_lookup_window(
+        self, num_present: int, req_context: ReqContext
+    ) -> int | None:
+        """See OffloadingManager.prefix_lookup_window(). The tiering manager
+        uses the smallest window of the tiers a request may read."""
+        return None
 
     @abstractmethod
     def submit_store(self, job_metadata: TransferJob) -> None:

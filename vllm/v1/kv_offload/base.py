@@ -435,6 +435,23 @@ class OffloadingManager(ABC):
         """
         pass
 
+    def prefix_lookup_window(
+        self, num_present: int, req_context: ReqContext
+    ) -> int | None:
+        """How many keys a prefix scan may look up once one is unresolved.
+
+        A scan that matches keys in order and stops at the first miss calls
+        this when lookup() first returns RETRY for one of its keys, with the
+        number of keys found before it. The scan then looks up at most this
+        many keys, starting at the unresolved one, and leaves the rest to a
+        later scan: keys past a miss are never used, so probing them early
+        is wasted work for a tier whose lookups are slow. The scan's result
+        does not change, only when the later keys are asked for.
+
+        Returns a positive count, or None (default) to look up every key.
+        """
+        return None
+
     @abstractmethod
     def commit_hits(
         self,

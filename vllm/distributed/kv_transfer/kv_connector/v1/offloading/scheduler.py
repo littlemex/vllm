@@ -526,7 +526,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         num_readable_prefix = 0
         in_readable_prefix = True
         defer_lookup = False
+        # Set at the first unresolved key: keys from here on are not looked
+        # up in this scan (see OffloadingManager.prefix_lookup_window()).
+        stop_idx: int | None = None
         for local_idx, key in enumerate(keys):
+            if stop_idx is not None and local_idx >= stop_idx:
+                break
             result = _manager_lookup(self, key, req_context, probe=probe)
             match result:
                 case LookupResult.HIT | LookupResult.HIT_PENDING:
@@ -551,7 +556,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     hit_count += 1
                 case LookupResult.RETRY:
                     # Not converged. Don't break: keep scanning to let the
-                    # manager kick off async lookups (until a miss is seen).
+                    # manager kick off async lookups (until a miss is seen),
+                    # within the window the manager allows.
+                    if not defer_lookup:
+                        # Every key before this one was found.
+                        window = self.manager.prefix_lookup_window(
+                            local_idx, req_context
+                        )
+                        if window is not None:
+                            stop_idx = local_idx + max(1, window)
                     in_readable_prefix = False
                     defer_lookup = True
                 case LookupResult.MISS:

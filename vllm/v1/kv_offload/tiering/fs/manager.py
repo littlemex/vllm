@@ -44,6 +44,7 @@ from vllm.v1.kv_offload.tiering.base import (
     ScheduleEndContext,
     SecondaryTierManager,
     TransferJob,
+    growing_prefix_window,
 )
 from vllm.v1.kv_offload.tiering.fs.io import (
     batch_load_block,
@@ -112,6 +113,8 @@ class FileSystemTierManager(SecondaryTierManager):
         lookup_max_pending_keys: int = 0,
         lookup_cancel_unwanted: bool = False,
         lookup_stats_log_interval_s: float = 0.0,
+        prefix_window_initial: int = 0,
+        prefix_window_max: int = 256,
     ):
         """Args:
         offloading_spec: Contains normalized offloading configuration and
@@ -141,6 +144,10 @@ class FileSystemTierManager(SecondaryTierManager):
             request asks for any of its keys.
         lookup_stats_log_interval_s: Interval of the existence-check
             statistics log line (0: never).
+        prefix_window_initial: Keys a prefix scan may look up past its first
+            unresolved one (0, default: no limit). The window grows with the
+            keys found, so a present prefix is still found in a few scans.
+        prefix_window_max: Largest such window.
 
         """
         super().__init__(
@@ -151,6 +158,14 @@ class FileSystemTierManager(SecondaryTierManager):
             access_mode=access_mode,
         )
         self.locality = Locality(locality) if locality is not None else None
+        if prefix_window_initial < 0 or prefix_window_max < prefix_window_initial:
+            raise ValueError(
+                "prefix_window_initial must be >= 0 and prefix_window_max >= "
+                f"prefix_window_initial, got {prefix_window_initial} and "
+                f"{prefix_window_max}"
+            )
+        self._prefix_window_initial = prefix_window_initial
+        self._prefix_window_max = prefix_window_max
 
         self.events: list[OffloadingEvent] | None = None
         if enable_kv_events:
@@ -225,6 +240,14 @@ class FileSystemTierManager(SecondaryTierManager):
         )
         # Set while drain_jobs() / shutdown waits on the pool
         self._draining = False
+
+    @override
+    def prefix_lookup_window(
+        self, num_present: int, req_context: ReqContext
+    ) -> int | None:
+        return growing_prefix_window(
+            num_present, self._prefix_window_initial, self._prefix_window_max
+        )
 
     @override
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
