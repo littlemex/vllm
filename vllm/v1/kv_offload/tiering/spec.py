@@ -68,7 +68,6 @@ from vllm.v1.kv_offload.base import (
     OffloadingManager,
     OffloadingMetricMetadata,
     OffloadingParent,
-    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
@@ -111,7 +110,30 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
-    STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
+    # No override here: inherit CPUOffloadingSpec.STORE_TRIGGERS_ALLOWED
+    # (ON_COMPUTE, ON_PREEMPTION). The GPU-block-reuse safety that
+    # on_preemption needs is enforced by the shared connector layer, not by
+    # this spec or its manager: OffloadingConnectorScheduler flushes every
+    # on_preemption store job in the step that frees its GPU blocks
+    # (`_current_batch_jobs_to_flush`), and OffloadingConnectorWorker makes
+    # that step's compute wait on the flushed copy
+    # (`handle_preemptions()` -> `worker.make_compute_wait()`) before it can
+    # overwrite those blocks. That path keys only on `StoreTrigger` and GPU
+    # block IDs, not on which OffloadingManager answered prepare_store(), so
+    # it already applies to TieringOffloadingManager unchanged. The
+    # `worker.make_compute_wait()` it calls is not a no-op here either:
+    # create_worker() below (like CPUOffloadingSpec's) returns a real
+    # CPUOffloadingWorker, whose make_compute_wait() is the same
+    # implementation -- it is the identical path CPUOffloadingSpec's
+    # on_preemption already relies on, not a separate one. Below
+    # that, TieringOffloadingManager.prepare_store()/complete_store() cascade
+    # a chunk to a secondary tier only after the primary (CPU) tier's own
+    # write is confirmed, for any trigger, so no tiering-specific change was
+    # needed there either. The one secondary-tier-specific hazard -- a
+    # writable P2P tier's own producer/consumer handshake assumes every
+    # request it serves reaches on_compute's eager store, which on_preemption
+    # does not guarantee -- is rejected at that tier, not here; see
+    # tiering/p2p/manager.py.
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
         "secondary_tiers",

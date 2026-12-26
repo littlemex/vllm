@@ -3256,21 +3256,27 @@ def test_partial_tail_round_trip_serves_mamba_checkpoint(cow_on_completion_step)
 
 
 def _make_tiering_engine_scheduler(
-    secondary_tiers: list[dict[str, Any]], num_workers: int = 1
+    secondary_tiers: list[dict[str, Any]],
+    num_workers: int = 1,
+    *,
+    store_trigger: str = "on_compute",
 ):
     """A real engine scheduler whose OffloadingConnector runs the real
     TieringOffloadingSpec manager; tests play the workers' reports."""
     vllm_config = create_vllm_config(block_size=4, max_num_batched_tokens=64)
     vllm_config.parallel_config.world_size = num_workers
     vllm_config.scheduler_config.async_scheduling = False
+    extra_config: dict[str, Any] = {
+        "spec_name": "TieringOffloadingSpec",
+        "cpu_bytes_to_use": 16 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
+        "secondary_tiers": secondary_tiers,
+    }
+    if store_trigger != "on_compute":
+        extra_config["store_trigger"] = store_trigger
     vllm_config.kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",
         kv_role="kv_both",
-        kv_connector_extra_config={
-            "spec_name": "TieringOffloadingSpec",
-            "cpu_bytes_to_use": 16 * SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT,
-            "secondary_tiers": secondary_tiers,
-        },
+        kv_connector_extra_config=extra_config,
     )
     worker_region = None
     kv_cache_config = None
@@ -3465,6 +3471,112 @@ def test_cache_reset_without_in_flight_jobs_holds_nothing():
         assert scheduler.reset_prefix_cache(reset_connector=True)
 
         assert not scheduler.has_requests()
+    finally:
+        scheduler.shutdown()
+
+
+def test_tiering_on_preemption_stores_only_at_preemption():
+    """store_trigger='on_preemption' on TieringOffloadingSpec.
+
+    Two properties, each checked on its own request so one cannot mask the
+    other:
+
+    1. A request that runs to completion without ever being preempted must
+       never produce a store job -- the opposite of the default
+       'on_compute' trigger exercised by every other test in this file,
+       which stores eagerly as soon as a chunk is computed.
+    2. A request that IS preempted spills only its own committed KV, at the
+       step it is preempted (not before). While that primary-tier (CPU)
+       write is still in flight -- across more than one step, not just the
+       one that issued it -- the secondary tier must not see it: the chunk
+       must not appear there (and the preempted request must not be quietly
+       readmitted mid-drain) until the GPU->primary copy is actually
+       reported finished. This does not check that a *different*,
+       concurrent request's primary-tier lookup() of the same pending key
+       is also denied; that is a known gap, not covered here.
+    """
+    scheduler, manager = _make_tiering_engine_scheduler(
+        [{"type": "example"}], store_trigger="on_preemption"
+    )
+    try:
+        secondary = manager.secondary_tiers[0]
+        assert isinstance(secondary, ExampleSecondaryTierManager)
+
+        # --- Property 1: finishing normally stores nothing. ---
+        finishing = create_request(num_tokens=16, block_size=4, max_tokens=1)
+        scheduler.add_request(finishing)
+        for reqs in ([finishing], []):
+            output = scheduler.schedule()
+            meta = output.kv_connector_metadata
+            assert isinstance(meta, OffloadingConnectorMetadata)
+            assert not meta.store_jobs
+            scheduler.update_from_output(output, create_model_runner_output(reqs))
+        assert not scheduler.has_unfinished_requests()
+        assert not secondary.chunks
+
+        # --- Property 2: a preempted request spills only its own KV, and
+        # only once the copy finishes. ---
+        preempted = create_request(num_tokens=16, block_size=4)
+        scheduler.add_request(preempted)
+
+        output = scheduler.schedule()
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        assert not meta.store_jobs
+        scheduler.update_from_output(output, create_model_runner_output([preempted]))
+
+        # Force a preemption without physically touching GPU memory, the
+        # same knob test_preemption_* tests elsewhere in this file use.
+        # Freeing the preempted request's own blocks afterward raises
+        # free_block_queue.num_free_blocks again on its own (it is not an
+        # input we keep pinned at 0), so the drain loop below asserts
+        # directly that `preempted` is never readmitted instead of assuming
+        # anything about the free-block count.
+        free_block_queue = scheduler.kv_cache_manager.block_pool.free_block_queue
+        free_block_queue.num_free_blocks = 0
+        output = scheduler.schedule()
+        assert output.preempted_req_ids == {preempted.request_id}
+        meta = output.kv_connector_metadata
+        assert isinstance(meta, OffloadingConnectorMetadata) and meta.store_jobs
+        store_jobs = dict(meta.store_jobs)
+        # Every spilled job belongs to the preempted request; the earlier,
+        # already-finished request left nothing pending to be confused with.
+        assert all(job.req_id == preempted.request_id for job in store_jobs.values())
+        # The connector marks every on_preemption store job to be flushed
+        # (submitted and waited on) this same step, ahead of the forward
+        # pass that may reuse the just-freed GPU blocks -- the metadata-level
+        # half of the GPU-reuse safety mechanism this trigger relies on.
+        assert set(store_jobs) <= (meta.jobs_to_flush or set())
+        # Close out the preemption step itself before checking anything
+        # that follows it.
+        scheduler.update_from_output(output, create_model_runner_output([]))
+
+        # The GPU->primary copy has not been reported finished yet: the
+        # primary-tier chunk is still write-pending and must not have
+        # cascaded to (be visible from) the secondary tier early. Check
+        # across more than one step with no report, not only the step that
+        # issued the store, so a cascade that is merely late would not pass.
+        # Also confirm the preempted request is not quietly readmitted
+        # mid-drain, which would make the "no report yet" premise false.
+        for _ in range(3):
+            assert not secondary.chunks
+            output = scheduler.schedule()
+            assert preempted.request_id not in output.num_scheduled_tokens
+            scheduler.update_from_output(output, create_model_runner_output([]))
+        assert not secondary.chunks
+
+        # A fresh, not-yet-applied step carries the completion report, same
+        # as _store_in_flight()/_report_jobs() elsewhere in this file.
+        output = scheduler.schedule()
+        assert preempted.request_id not in output.num_scheduled_tokens
+        _report_jobs(scheduler, output, set(store_jobs))
+        # Only after the write is confirmed finished does it cascade.
+        for _ in range(10):
+            if secondary.chunks:
+                break
+            output = scheduler.schedule()
+            scheduler.update_from_output(output, create_model_runner_output([]))
+        assert secondary.chunks
     finally:
         scheduler.shutdown()
 

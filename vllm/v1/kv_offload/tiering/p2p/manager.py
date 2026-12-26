@@ -25,6 +25,7 @@ from vllm.v1.kv_offload.base import (
     OffloadPolicy,
     ReqContext,
     ScheduleEndContext,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -343,6 +344,30 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             tier_type,
             access_mode=access_mode,
         )
+        if self.access_mode.can_write and any(
+            t is not StoreTrigger.ON_COMPUTE for t in offloading_spec.store_triggers
+        ):
+            # A write-capable P2P tier is a PD/symmetric producer: it stages
+            # blocks for a specific remote fetch round bound to this
+            # request's own compute, not to a fixed deadline (see the "PD
+            # stores bind to round 0" note on lookup() below;
+            # unbound_store_timeout_s is a different thing -- how long an
+            # already-staged, unclaimed store is held before being reaped,
+            # not a deadline for staging to happen). Under on_preemption
+            # nothing is staged until the request is preempted, which may be
+            # late, or never for a request that finishes first -- the
+            # consumer would wait out its load timeout with nothing to
+            # fetch. A read-only P2P tier (access_mode="read": a pure
+            # consumer, or a would-be producer configured never to stage)
+            # has access_mode.can_write False, so it never reaches this
+            # guard. The other secondary tiers (fs, obj, kvcr) do write
+            # under on_preemption too, but have no such request-scoped
+            # delivery deadline to a remote waiter, so they are unaffected.
+            raise ValueError(
+                "A writable P2P secondary tier only supports "
+                "store_trigger='on_compute'; set 'access_mode': 'read' on the "
+                "p2p tier or use store_trigger='on_compute'."
+            )
         try:
             timeout_s = float(unbound_store_timeout_s)
         except (TypeError, ValueError):
