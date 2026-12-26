@@ -190,11 +190,15 @@ class AsyncLookupManager(ABC):
         self._tier_type = tier_type
         self._config = config or LookupConfig()
         # Deadline bookkeeping (only with deadline_s): req_id -> number of
-        # unresolved keys it references, and the time that number last
-        # rose from 0, i.e. since when the request has been waiting.
+        # unresolved keys it references, the time that number last rose
+        # from 0, and the seconds it waited in earlier such periods. A
+        # request that asks for its keys in several rounds (a prefix scan
+        # with a lookup window) waits in several periods; the deadline
+        # covers their sum, not the time between them.
         self._track_wait = self._config.deadline_s is not None
         self._req_unresolved: dict[str, int] = {}
         self._req_started: dict[str, float] = {}
+        self._req_waited: dict[str, float] = {}
         # req_id -> keys it was told are absent without a verdict (deadline
         # passed, or shed by the bound); they stay absent for that request.
         self._req_absent: dict[str, set[OffloadKey]] = {}
@@ -489,6 +493,7 @@ class AsyncLookupManager(ABC):
             self._release(key, self._lookup_state[key], req_id)
         self._req_unresolved.pop(req_id, None)
         self._req_started.pop(req_id, None)
+        self._req_waited.pop(req_id, None)
         self._req_absent.pop(req_id, None)
 
     def reset(self) -> None:
@@ -499,6 +504,7 @@ class AsyncLookupManager(ABC):
         self._lookup_batch.clear()
         self._req_unresolved.clear()
         self._req_started.clear()
+        self._req_waited.clear()
         self._req_absent.clear()
         if self._config.cancel_unwanted:
             for job in self._inflight_jobs.values():
@@ -561,16 +567,19 @@ class AsyncLookupManager(ABC):
             self._req_unresolved[req_id] = n
         else:
             self._req_unresolved.pop(req_id, None)
-            self._req_started.pop(req_id, None)
+            started = self._req_started.pop(req_id, None)
+            if started is not None:
+                self._req_waited[req_id] = (
+                    self._req_waited.get(req_id, 0.0) + time.monotonic() - started
+                )
 
     def _waited_too_long(self, req_id: str) -> bool:
         started = self._req_started.get(req_id)
         deadline_s = self._config.deadline_s
-        return (
-            started is not None
-            and deadline_s is not None
-            and time.monotonic() - started > deadline_s
-        )
+        if started is None or deadline_s is None:
+            return False
+        waited = self._req_waited.get(req_id, 0.0) + time.monotonic() - started
+        return waited > deadline_s
 
     def _maybe_log_stats(self, now: float) -> None:
         interval = self._config.stats_log_interval_s

@@ -165,6 +165,31 @@ def test_deadline_counts_time_waiting_not_time_since_first_lookup():
         mgr.shutdown()
 
 
+def test_deadline_covers_the_sum_of_separate_waits():
+    mgr = _Probe(existing={_key(i) for i in range(3)}, deadline_s=0.3)
+    try:
+        mgr.lookup(_key(0), _ctx("r"))
+        assert _resolve(mgr, [_key(0)], _ctx("r")) == [True]
+        time.sleep(0.35)  # nothing unresolved: not waiting, not counted
+        mgr.gate = threading.Event()
+        assert mgr.lookup(_key(1), _ctx("r")) is None
+        mgr.flush()
+        time.sleep(0.2)  # waiting: counted
+        assert mgr.lookup(_key(1), _ctx("r")) is None
+        mgr.gate.set()
+        assert _resolve(mgr, [_key(1)], _ctx("r")) == [True]
+        mgr.gate = threading.Event()
+        assert mgr.lookup(_key(2), _ctx("r")) is None  # a later round
+        mgr.flush()
+        time.sleep(0.15)
+        # 0.2 s + 0.15 s of waiting > 0.3 s, though this round took 0.15 s.
+        assert mgr.lookup(_key(2), _ctx("r")) is False
+    finally:
+        if mgr.gate is not None:
+            mgr.gate.set()
+        mgr.shutdown()
+
+
 def test_expired_request_stops_waiting_and_its_probe_is_skipped():
     mgr = _Probe(workers=1, chunk_keys=1, deadline_s=0.1, cancel_unwanted=True)
     mgr.gate = threading.Event()
