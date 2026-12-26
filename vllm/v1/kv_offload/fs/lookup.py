@@ -12,7 +12,7 @@ try:
 except ImportError:
     _HAS_BATCH_LOOKUP_C = False
 
-from vllm.v1.kv_offload.async_lookup import AsyncLookupManager
+from vllm.v1.kv_offload.async_lookup import AsyncLookupManager, LookupConfig
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.file_mapper import FileMapper
 
@@ -21,9 +21,15 @@ class FsAsyncLookupManager(AsyncLookupManager):
     """Async existence checks for files named by a FileMapper."""
 
     def __init__(
-        self, file_mapper: FileMapper, tier_type: str, all_ranks: bool = False
+        self,
+        file_mapper: FileMapper,
+        tier_type: str,
+        all_ranks: bool = False,
+        config: LookupConfig | None = None,
     ) -> None:
-        super().__init__(tier_type=tier_type)
+        # batch_lookup only reads the file system, so workers may run it
+        # concurrently.
+        super().__init__(tier_type=tier_type, config=config)
         self._file_mapper = file_mapper
         # Direct FS: each worker reads its own file, so a hit needs all of them.
         self._all_ranks = all_ranks
