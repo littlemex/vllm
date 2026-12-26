@@ -355,10 +355,13 @@ class NixlClientDataPlane(ClientDataPlane):
             except Exception as exc:
                 logger.warning("remove_remote_agent failed: %s", exc)
             self._remote = None
+        start = time.monotonic()
         try:
             self._agent.deregister_memory(self._reg)
         except Exception as exc:
             logger.warning("deregister_memory failed: %s", exc)
+        self.deregister_s = time.monotonic() - start
+        logger.info("memsrv client: deregistered in %.3f s", self.deregister_s)
 
 
 class ShmClientDataPlane(ClientDataPlane):

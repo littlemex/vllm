@@ -178,6 +178,12 @@ def main() -> None:
                         io.stop()
     finally:
         dp.close()
+        if hasattr(dp, "deregister_s"):
+            print(
+                json.dumps({"deregister_s": round(dp.deregister_s, 3)}),
+                file=sys.stderr,
+                flush=True,
+            )
 
 
 if __name__ == "__main__":
