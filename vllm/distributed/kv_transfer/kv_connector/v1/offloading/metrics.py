@@ -53,6 +53,7 @@ class _ConnectorMetricName:
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_lookup_sync_delay_seconds"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_lookup_async_delay_seconds"
     LOOKUP_DEFERRED_ROUNDS = "vllm:kv_offload_lookup_deferred_rounds"
+    LOOKUP_ROUND_GAP = "vllm:kv_offload_lookup_round_gap_seconds"
     LOOKUP_PRIMARY_HITS_LOST = "vllm:kv_offload_lookup_primary_hits_lost"
     ALLOCATION_FAILURE = "vllm:kv_offload_allocation_failure"
     DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
@@ -140,6 +141,12 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 1,
                 5,
                 10,
+                20,
+                30,
+                60,
+                120,
+                300,
+                600,
             ),
         ),
         _ConnectorMetricName.LOOKUP_DEFERRED_ROUNDS: OffloadingHistogramMetadata(
@@ -159,6 +166,33 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
         _ConnectorMetricName.ALLOCATION_FAILURE: OffloadingCounterMetadata(
             documentation=(
                 "Number of KV offload store allocation attempts that failed."
+            ),
+        ),
+        _ConnectorMetricName.LOOKUP_ROUND_GAP: OffloadingHistogramMetadata(
+            documentation=(
+                "Histogram of the time from a request's deferred offload "
+                "lookup to its next lookup, deferred or not, in seconds. The "
+                "sum over a request's gaps is its async lookup delay, less "
+                "any wait after the last deferral for a request finishing "
+                "unresolved."
+            ),
+            buckets=(
+                0.01,
+                0.02,
+                0.05,
+                0.1,
+                0.2,
+                0.5,
+                1,
+                2,
+                5,
+                10,
+                20,
+                30,
+                60,
+                120,
+                300,
+                600,
             ),
         ),
         _ConnectorMetricName.LOOKUP_PRIMARY_HITS_LOST: OffloadingCounterMetadata(

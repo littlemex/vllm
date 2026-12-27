@@ -46,6 +46,13 @@ def test_deferred_rounds_are_reported_on_resolve():
     assert reduced[f"{name}_sum"] == deferred
     assert reduced[f"{_ConnectorMetricName.LOOKUP_ASYNC_DELAY}_count"] == 1
     assert req_status.deferred_lookup_rounds == 0
+    # One gap after each deferred lookup; together they span the async delay.
+    gap = _ConnectorMetricName.LOOKUP_ROUND_GAP
+    assert reduced[f"{gap}_count"] == deferred
+    assert reduced[f"{gap}_sum"] <= reduced[
+        f"{_ConnectorMetricName.LOOKUP_ASYNC_DELAY}_sum"
+    ] + 1e-6
+    assert req_status.last_deferred_lookup_time is None
 
 
 def _windowed(verdicts_of, window, preresolved_of=lambda g, i: False):

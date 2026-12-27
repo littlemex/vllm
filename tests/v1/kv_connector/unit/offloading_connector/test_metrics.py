@@ -80,6 +80,12 @@ def test_connector_metric_histogram_buckets():
         1,
         5,
         10,
+        20,
+        30,
+        60,
+        120,
+        300,
+        600,
     )
 
 

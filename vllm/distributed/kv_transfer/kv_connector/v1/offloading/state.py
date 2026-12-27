@@ -544,6 +544,8 @@ class RequestOffloadState:
     deferred_lookup_start_time: float | None = None
     # Deferred lookups since deferred_lookup_start_time was set.
     deferred_lookup_rounds: int = 0
+    # Start of the latest deferred lookup, to time the gap to the next one.
+    last_deferred_lookup_time: float | None = None
     # Fine-grained token boundary selected beyond the last complete offload
     # chunk. It is consumed when the corresponding load is scheduled.
     partial_tail_boundary: int | None = None

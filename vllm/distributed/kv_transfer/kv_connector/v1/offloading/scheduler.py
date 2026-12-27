@@ -636,6 +636,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status.deferred_lookup_rounds,
         )
         req_status.deferred_lookup_rounds = 0
+        req_status.last_deferred_lookup_time = None
+
+    def _maybe_observe_lookup_round_gap(
+        self, req_status: RequestOffloadState, now: float
+    ) -> None:
+        last = req_status.last_deferred_lookup_time
+        if last is not None:
+            self._connector_stats.observe_histogram(
+                _ConnectorMetricName.LOOKUP_ROUND_GAP, now - last
+            )
 
     def _generate_job_id(self) -> int:
         job_id = self._job_counter
@@ -1365,10 +1375,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
                 time.monotonic() - lookup_start,
             )
+            self._maybe_observe_lookup_round_gap(req_status, lookup_start)
             if num_hit_tokens is None:
                 if req_status.deferred_lookup_start_time is None:
                     req_status.deferred_lookup_start_time = lookup_start
                 req_status.deferred_lookup_rounds += 1
+                req_status.last_deferred_lookup_time = lookup_start
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
         if num_hit_tokens == 0:
